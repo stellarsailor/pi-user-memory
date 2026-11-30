@@ -96,7 +96,7 @@ export default function (pi: ExtensionAPI) {
       if (verb === 'status') {
         const cfg = getConfig();
         const enabled = cfg.enabled && store.getSetting('enabled', true);
-        ctx.ui.notify(`User memory: ${enabled ? 'ON' : 'OFF'} | ${store.count()} facts | model: ${cfg.memoryModel?.provider + '/' + cfg.memoryModel?.id || 'current Pi model'} | localOnly: ${cfg.localOnly} | db: ${DB}`, 'info');
+        ctx.ui.notify(`User memory: ${enabled ? 'ON' : 'OFF'} | ${store.count()} facts | model: ${cfg.memoryModel ? `${cfg.memoryModel.provider}/${cfg.memoryModel.id}` : 'current Pi model'} | localOnly: ${cfg.localOnly} | db: ${DB}`, 'info');
       } else if (verb === 'show' || verb === 'profile') {
         const content = verb === 'profile' ? store.profile() : describeFacts(store.facts(120));
         if (ctx.hasUI && content.length > 4000) {
