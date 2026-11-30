@@ -9,6 +9,10 @@ Health, sexual, political, religious, biometric and similar highly sensitive fac
 To UPDATE an existing memory, reuse exactly its category/key; don't make a near-duplicate. For explicit user requests to forget or no longer store a fact, use forget on the existing category/key. Never infer forget from a hypothetical. Never recreate a forgotten fact unless the user explicitly asks to remember it again: use restore=true.
 For each operation, cite the user message entry id as source_entry. Do not invent source ids. If nothing is worth keeping, return {"operations":[]}. Maximum 10 operations per call.`;
 
+function validConfidence(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0.6 && value <= 1;
+}
+
 export function parseOperations(text, allowedEntries) {
   let content = String(text ?? '').trim();
   const fenced = content.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
@@ -21,7 +25,7 @@ export function parseOperations(text, allowedEntries) {
     if (!op || (op.action !== 'upsert' && op.action !== 'forget')) continue;
     if (!CATEGORIES.has(op.category) || !allowed.has(op.source_entry)) continue;
     if (typeof op.key !== 'string' || !/^[a-z][a-z0-9_]{1,119}$/.test(normalizeKey(op.key))) continue;
-    if (op.action === 'upsert' && (typeof op.value !== 'string' || typeof op.confidence !== 'number' || !Number.isFinite(op.confidence) || op.confidence < 0.6 || op.confidence > 1)) continue;
+    if (op.action === 'upsert' && (typeof op.value !== 'string' || !validConfidence(op.confidence))) continue;
     if (op.sensitive !== undefined && typeof op.sensitive !== 'boolean') continue;
     if (op.restore !== undefined && typeof op.restore !== 'boolean') continue;
     accepted.push(op);
