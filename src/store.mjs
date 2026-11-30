@@ -141,8 +141,9 @@ export class MemoryStore {
   }
   profile() {
     const result = [];
+    const allFacts = this.facts();
     for (const category of CATEGORIES) {
-      const facts = this.facts().filter(f => f.category === category);
+      const facts = allFacts.filter(f => f.category === category);
       if (facts.length) result.push(`## ${category}\n${facts.map(f => `- ${f.value}`).join('\n')}`);
     }
     return result.join('\n\n');
