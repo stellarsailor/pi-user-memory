@@ -115,10 +115,14 @@ export class MemoryStore {
       return result;
     } catch(e) {this.db.exec('ROLLBACK');throw e;}
   }
-  forget(term) {
+  findMatches(term) {
     const query=String(term).trim().toLowerCase();
-    if(!query) return 0;
-    const found=this.facts().filter(f => f.key.toLowerCase()===query || `${f.category}/${f.key}`.toLowerCase()===query || f.value.toLowerCase().includes(query));
+    if(!query) return [];
+    // The recall limit must not restrict explicit user deletion.
+    return this.facts(-1).filter(f => f.key.toLowerCase()===query || `${f.category}/${f.key}`.toLowerCase()===query || f.value.toLowerCase().includes(query));
+  }
+  forget(term) {
+    const found=this.findMatches(term);
     if(!found.length) return 0;
     for(const f of found) this.apply([{action:'forget',category:f.category,key:f.key}],{sessionId:'manual',entryId:'command'});
     return found.length;

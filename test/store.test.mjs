@@ -47,3 +47,19 @@ test('pause is persisted and export omits source transcript contents',()=>{
  db.apply([{action:'upsert',category:'other',key:'timezone',value:'America/Toronto',confidence:0.95}],src);
  const backup=db.export();assert.equal(backup.facts.length,1);assert.equal(JSON.stringify(backup).includes('raw transcript'),false);db.close();
 });
+
+test('explicit forget searches facts older than the recall limit',()=>{
+ const db=setup();
+ try {
+  const insert=db.db.prepare("INSERT INTO facts(id,category,fact_key,value,confidence,updated_at,source_session,source_entry) VALUES(?,?,?,?,?,?,?,?)");
+  db.db.exec('BEGIN');
+  for(let i=0;i<3001;i++) insert.run(String(i),'other','fact_'+i,i===0?'Old unique memory':'Other memory',0.9,new Date(i).toISOString(),'s','e');
+  db.db.exec('COMMIT');
+  assert.equal(db.facts().some(f=>f.key==='fact_0'),false);
+  assert.deepEqual(db.findMatches('OLD UNIQUE MEMORY').map(f=>f.key),['fact_0']);
+  assert.equal(db.forget('other/fact_0'),1);
+  assert.equal(db.count(),3000);
+  assert.equal(db.findMatches('Old unique memory').length,0);
+  assert.equal(db.apply([{action:'upsert',category:'other',key:'fact_0',value:'Old unique memory',confidence:0.9}],src).upserted,0);
+ } finally { db.close(); }
+});
