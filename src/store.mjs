@@ -86,7 +86,7 @@ export class MemoryStore {
       for (const op of operations.slice(0,30)) {
         if (!op || !CATEGORIES.has(op.category)) {result.skipped++;continue;}
         const key=normalizeKey(op.key);
-        if (!key || key.length < 2 || key.length > 120) {result.skipped++;continue;}
+        if (!/^[a-z][a-z0-9_]{1,119}$/.test(key)) {result.skipped++;continue;}
         if (op.action === 'forget') {
           this.db.prepare('DELETE FROM facts WHERE category=? AND fact_key=?').run(op.category,key);
           this.db.prepare('INSERT INTO tombstones(category,fact_key,removed_at) VALUES(?,?,?) ON CONFLICT(category,fact_key) DO UPDATE SET removed_at=excluded.removed_at').run(op.category,key,recordedAt);
