@@ -89,7 +89,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand('user-memory', {
-    description: 'Personal memory: status | profile | show | forget TEXT | export | pause | resume | clear',
+    description: 'Personal memory: status | profile | show | search TEXT | forget TEXT | export | pause | resume | clear',
     handler: async (args, ctx) => {
       const [verb, ...rest] = String(args || 'status').trim().split(/\s+/);
       const term = rest.join(' ').trim();
@@ -103,6 +103,18 @@ export default function (pi: ExtensionAPI) {
           await ctx.ui.editor('User memory (read-only preview)', content);
         } else {
           ctx.ui.notify((content || '(no saved memories)').slice(0, 4000), 'info');
+        }
+      } else if (verb === 'search') {
+        if (!term) { ctx.ui.notify('Usage: /user-memory search <key, category or phrase>', 'warning'); return; }
+        const { matches, total } = store.search(term);
+        if (!total) { ctx.ui.notify('No matching saved memories.', 'info'); return; }
+        const heading = `User memory search: ${total} match(es); showing up to ${matches.length}`;
+        const content = describeFacts(matches);
+        if (ctx.hasUI && content.length > 3500) {
+          await ctx.ui.editor(heading + ' (read-only preview)', content);
+        } else {
+          const preview = content.slice(0, 3500);
+          ctx.ui.notify(heading + '\n' + preview + (preview.length < content.length ? '\n[Output truncated]' : ''), 'info');
         }
       } else if (verb === 'pause' || verb === 'resume') {
         store.setSetting('enabled', verb === 'resume');
@@ -123,7 +135,7 @@ export default function (pi: ExtensionAPI) {
         writeFileSync(target, JSON.stringify(store.export(), null, 2), { mode: 0o600, flag: 'wx' });
         ctx.ui.notify(`Memory exported: ${target}`, 'info');
       } else {
-        ctx.ui.notify('Usage: /user-memory [status|profile|show|forget TEXT|export|pause|resume|clear]', 'info');
+        ctx.ui.notify('Usage: /user-memory [status|profile|show|search TEXT|forget TEXT|export|pause|resume|clear]', 'info');
       }
     },
   });
