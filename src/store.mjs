@@ -77,6 +77,21 @@ export class MemoryStore {
     return this.db.prepare('SELECT id,category,fact_key AS key,value,importance,confidence,updated_at AS updatedAt,source_session AS sourceSession,source_entry AS sourceEntry FROM facts ORDER BY updated_at DESC LIMIT ?').all(limit);
   }
   count() { return this.db.prepare('SELECT count(*) AS n FROM facts').get().n; }
+  search(query, limit=120) {
+    const normalize = value => String(value ?? '').normalize('NFKC').trim().toLowerCase();
+    const needle = normalize(query);
+    const matches = [];
+    let total = 0;
+    if (!needle) return {matches, total};
+    const cap = Number.isFinite(limit) ? Math.max(0, Math.min(120, Math.floor(limit))) : 120;
+    const rows = this.db.prepare('SELECT id,category,fact_key AS key,value,importance,confidence,updated_at AS updatedAt,source_session AS sourceSession,source_entry AS sourceEntry FROM facts ORDER BY updated_at DESC, id ASC').iterate();
+    for (const fact of rows) {
+      if (![fact.category, fact.key, fact.value, `${fact.category}/${fact.key}`].some(field => normalize(field).includes(needle))) continue;
+      total++;
+      if (matches.length < cap) matches.push(fact);
+    }
+    return {matches, total};
+  }
   apply(operations, source, options={}) {
     const allowSensitive = options.allowSensitive === true;
     const recordedAt = new Date().toISOString();
