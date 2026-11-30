@@ -109,7 +109,7 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(`User memory ${verb === 'pause' ? 'paused' : 'resumed'}`, 'info');
       } else if (verb === 'forget') {
         if (!term) { ctx.ui.notify('Usage: /user-memory forget <key or phrase>', 'warning'); return; }
-        const matches = store.facts().filter((fact) => fact.key.toLowerCase() === term.toLowerCase() || `${fact.category}/${fact.key}`.toLowerCase() === term.toLowerCase() || fact.value.toLowerCase().includes(term.toLowerCase()));
+        const matches = store.findMatches(term);
         if (matches.length > 1 && (!ctx.hasUI || !(await ctx.ui.confirm('Forget memories?', `Delete ${matches.length} matching facts?`)))) return;
         const count = store.forget(term);
         ctx.ui.notify(`${count} fact(s) forgotten. Original Pi transcripts are NOT deleted.`, count ? 'info' : 'warning');
