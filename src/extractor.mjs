@@ -51,5 +51,5 @@ export function textOfAssistant(message) {
   if (message?.stopReason === 'error' || message?.stopReason === 'aborted' || message?.stopReason === 'length') {
     throw new Error(message.errorMessage || `Model stopped: ${message.stopReason}`);
   }
-  return Array.isArray(message?.content) ? message.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n') : '';
+  return Array.isArray(message?.content) ? message.content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n') : '';
 }
