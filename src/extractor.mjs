@@ -36,7 +36,7 @@ export function collectEntries(branch, sessionId, seen, maxCount = 6) {
       id: entry.id,
       sessionId,
       text: (typeof entry.message.content === 'string' ? entry.message.content
-        : Array.isArray(entry.message.content) ? entry.message.content.filter((item) => item.type === 'text').map((item) => item.text).join('\n') : '').slice(0, 4000),
+        : Array.isArray(entry.message.content) ? entry.message.content.filter((item) => item?.type === 'text' && typeof item.text === 'string').map((item) => item.text).join('\n') : '').slice(0, 4000),
     }));
 }
 
