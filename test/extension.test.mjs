@@ -93,3 +93,17 @@ test('does not transmit user messages when localOnly blocks a remote model', asy
 });
 
 test.after(() => { rmSync(dir, { recursive: true, force: true }); });
+
+test('malformed localOnly values cannot enable remote extraction', async () => {
+  const config = join(dir, 'config.json');
+  try {
+    for (const localOnly of [null, 0, '', 'false']) {
+      writeFileSync(config, JSON.stringify({ localOnly }));
+      const h = harness({ modelUrl: 'https://api.example.com/v1' });
+      try {
+        await invoke(h, 'agent_settled', { aborted: false }, h.ctx);
+        assert.equal(h.calls.length, 0, JSON.stringify(localOnly));
+      } finally { await invoke(h, 'session_shutdown'); }
+    }
+  } finally { rmSync(config, { force: true }); }
+});
