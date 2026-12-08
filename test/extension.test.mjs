@@ -77,29 +77,108 @@ test('extracts user fact in one session, injects it in a new session, and avoids
 });
 
 test('pause/resume and forget work through commands; no raw transcript included in export', async () => {
-  const h = harness();
-  await command(h, 'pause');
-  const event = { messageType: 'user', prompt: 'furniture', systemPromptOptions: {sections:{}}};
-  await invoke(h, 'before_agent_start', event, h.ctx);
-  assert.equal(event.systemPromptOptions.sections.pi_user_memory, undefined);
-  await command(h, 'resume');
-  await command(h, 'forget preferences/interior_style');
-  const memory = new MemoryStore(join(dir, 'memory.sqlite'));
-  assert.equal(memory.count(), 0);
-  memory.close();
-  await command(h, 'export');
-  const exportedPath = h.notifications.find((n) => n.startsWith('Memory exported: '))?.split('Memory exported: ')[1];
-  assert.ok(exportedPath && existsSync(exportedPath));
-  assert.equal(statSync(exportedPath).mode & 0o777, 0o600);
-  assert.equal(JSON.parse(readFileSync(exportedPath, 'utf8')).facts.length, 0);
-  await invoke(h, 'session_shutdown');
+  const h = harness({
+    sessionId: 'cmd-lifecycle-session',
+    entryId: 'cmd-lifecycle-entry',
+    content: 'I strongly prefer linen curtains in the living room.',
+    response: JSON.stringify({
+      operations: [{
+        action: 'upsert',
+        category: 'preferences',
+        key: 'curtain_fabric',
+        value: 'Prefers linen curtains in the living room',
+        confidence: 0.95,
+        importance: 'high',
+        sensitive: false,
+        source_entry: 'cmd-lifecycle-entry',
+      }],
+    }),
+  });
+  try {
+    await invoke(h, 'agent_settled', { aborted: false }, h.ctx);
+    assert.equal(h.calls.length, 1);
+
+    await command(h, 'pause');
+    const pausedEvent = { messageType: 'user', prompt: 'curtains', systemPromptOptions: { sections: {} } };
+    await invoke(h, 'before_agent_start', pausedEvent, h.ctx);
+    assert.equal(pausedEvent.systemPromptOptions.sections.pi_user_memory, undefined);
+
+    await command(h, 'resume');
+    const resumedEvent = { messageType: 'user', prompt: 'curtains', systemPromptOptions: { sections: {} } };
+    await invoke(h, 'before_agent_start', resumedEvent, h.ctx);
+    assert.match(resumedEvent.systemPromptOptions.sections.pi_user_memory, /linen curtains/);
+
+    await command(h, 'forget preferences/curtain_fabric');
+    const memory = new MemoryStore(join(dir, 'memory.sqlite'));
+    try {
+      assert.equal(memory.findMatches('preferences/curtain_fabric').length, 0);
+    } finally { memory.close(); }
+
+    await command(h, 'export');
+    const exportedPath = h.notifications.find((n) => n.startsWith('Memory exported: '))?.split('Memory exported: ')[1];
+    assert.ok(exportedPath && existsSync(exportedPath));
+    assert.equal(statSync(exportedPath).mode & 0o777, 0o600);
+    const exportedText = readFileSync(exportedPath, 'utf8');
+    assert.equal(exportedText.includes('I strongly prefer linen curtains'), false);
+    assert.equal(JSON.parse(exportedText).facts.some((f) => f.key === 'curtain_fabric'), false);
+  } finally {
+    await command(h, 'resume');
+    await invoke(h, 'session_shutdown');
+  }
 });
 
-test('does not transmit user messages when localOnly blocks a remote model', async () => {
-  const h = harness({modelUrl: 'https://api.example.com/v1'});
-  await invoke(h, 'agent_settled', {aborted: false}, h.ctx);
-  assert.equal(h.calls.length, 0);
-  await invoke(h, 'session_shutdown');
+test('does not transmit user messages when localOnly blocks a remote or non-HTTP model', async () => {
+  const remote = harness({
+    modelUrl: 'https://api.example.com/v1',
+    sessionId: 'remote-default-blocked-session',
+    entryId: 'remote-default-blocked-entry',
+  });
+  try {
+    await invoke(remote, 'agent_settled', { aborted: false }, remote.ctx);
+    assert.equal(remote.calls.length, 0);
+  } finally {
+    await invoke(remote, 'session_shutdown');
+  }
+
+  const nonHttp = harness({
+    modelUrl: 'file://localhost/v1',
+    sessionId: 'nonhttp-local-blocked-session',
+    entryId: 'nonhttp-local-blocked-entry',
+  });
+  try {
+    await invoke(nonHttp, 'agent_settled', { aborted: false }, nonHttp.ctx);
+    assert.equal(nonHttp.calls.length, 0);
+  } finally {
+    await invoke(nonHttp, 'session_shutdown');
+  }
+
+  // Malformed falsy enabled values must not silently disable memory; only explicit false does.
+  const configPath = join(dir, 'config.json');
+  try {
+    writeFileSync(configPath, JSON.stringify({ enabled: 0 }));
+    const stillEnabled = harness({
+      sessionId: 'enabled-coercion-on-session',
+      entryId: 'enabled-coercion-on-entry',
+    });
+    try {
+      await command(stillEnabled, 'status');
+      assert.match(stillEnabled.notifications[0], /User memory: ON/);
+    } finally { await invoke(stillEnabled, 'session_shutdown'); }
+
+    writeFileSync(configPath, JSON.stringify({ enabled: false }));
+    const disabled = harness({
+      sessionId: 'enabled-coercion-off-session',
+      entryId: 'enabled-coercion-off-entry',
+    });
+    try {
+      await command(disabled, 'status');
+      assert.match(disabled.notifications[0], /User memory: OFF/);
+      await invoke(disabled, 'agent_settled', { aborted: false }, disabled.ctx);
+      assert.equal(disabled.calls.length, 0);
+    } finally { await invoke(disabled, 'session_shutdown'); }
+  } finally {
+    rmSync(configPath, { force: true });
+  }
 });
 
 test('malformed localOnly values and array config fail closed while explicit false allows remote extraction', async () => {
@@ -592,6 +671,143 @@ test('/user-memory forget confirms with full unbounded match count and forgets r
     }
   } finally {
     verify.close();
+  }
+});
+
+test('graceful error recovery in before_agent_start, agent_settled, and /user-memory command, plus mid-extraction pause check', async () => {
+  const origGetSetting = MemoryStore.prototype.getSetting;
+  const origContext = MemoryStore.prototype.context;
+  const origCount = MemoryStore.prototype.count;
+  const h = harness({
+    sessionId: 'error-recovery-session',
+    entryId: 'error-recovery-entry',
+    content: 'I enjoy pour-over coffee.',
+  });
+  try {
+    // Transient SQLite failure in before_agent_start skips injection instead of throwing.
+    MemoryStore.prototype.context = function () {
+      throw new Error('SQLITE_BUSY: database is locked');
+    };
+    const ev1 = { messageType: 'user', prompt: 'coffee', systemPromptOptions: { sections: {} } };
+    await assert.doesNotReject(() => invoke(h, 'before_agent_start', ev1, h.ctx));
+    assert.equal(ev1.systemPromptOptions.sections.pi_user_memory, undefined);
+    MemoryStore.prototype.context = origContext;
+
+    // Transient SQLite failure in getSetting degrades cleanly in both before_agent_start and agent_settled.
+    MemoryStore.prototype.getSetting = function () {
+      throw new Error('SQLITE_BUSY: database is locked');
+    };
+    const ev2 = { messageType: 'user', prompt: 'coffee', systemPromptOptions: { sections: {} } };
+    await assert.doesNotReject(() => invoke(h, 'before_agent_start', ev2, h.ctx));
+    assert.equal(ev2.systemPromptOptions.sections.pi_user_memory, undefined);
+
+    await assert.doesNotReject(() => invoke(h, 'agent_settled', { aborted: false }, h.ctx));
+    assert.ok(h.notifications.some((n) => n.includes('User memory extraction failed (will retry): SQLITE_BUSY')));
+    MemoryStore.prototype.getSetting = origGetSetting;
+
+    // Command handler catches unexpected store errors and notifies cleanly.
+    MemoryStore.prototype.count = function () {
+      throw new Error('disk I/O error');
+    };
+    await assert.doesNotReject(() => command(h, 'status'));
+    assert.ok(h.notifications.some((n) => n.includes('User memory command failed: disk I/O error')));
+    MemoryStore.prototype.count = origCount;
+
+    // Pausing while modelRegistry.complete is in-flight prevents committing extracted facts.
+    let resolveComplete;
+    let completeStarted;
+    const startedPromise = new Promise((r) => { completeStarted = r; });
+    const hPause = harness({
+      sessionId: 'mid-pause-session',
+      entryId: 'mid-pause-entry',
+      content: 'I prefer dark roasted beans.',
+    });
+    hPause.ctx.modelRegistry.complete = async () => {
+      completeStarted();
+      return new Promise((resolve) => {
+        resolveComplete = () => resolve({
+          stopReason: 'stop',
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              operations: [{
+                action: 'upsert',
+                category: 'preferences',
+                key: 'mid_pause_coffee',
+                value: 'Prefers dark roasted beans',
+                confidence: 0.95,
+                importance: 'normal',
+                sensitive: false,
+                source_entry: 'mid-pause-entry',
+              }],
+            }),
+          }],
+        });
+      });
+    };
+    try {
+      const settledPromise = invoke(hPause, 'agent_settled', { aborted: false }, hPause.ctx);
+      await startedPromise;
+      await command(hPause, 'pause');
+      resolveComplete();
+      await settledPromise;
+
+      const verify = new MemoryStore(join(dir, 'memory.sqlite'));
+      try {
+        assert.equal(verify.findMatches('preferences/mid_pause_coffee').length, 0);
+        assert.equal(verify.isSeen('mid-pause-session', 'mid-pause-entry'), false);
+      } finally { verify.close(); }
+    } finally {
+      await command(hPause, 'resume');
+      await invoke(hPause, 'session_shutdown');
+    }
+  } finally {
+    MemoryStore.prototype.getSetting = origGetSetting;
+    MemoryStore.prototype.context = origContext;
+    MemoryStore.prototype.count = origCount;
+    await invoke(h, 'session_shutdown');
+  }
+});
+
+test('/user-memory export writes unbounded >3,000 facts and avoids same-millisecond filename collisions', async () => {
+  const dbPath = join(dir, 'memory.sqlite');
+  const seed = new MemoryStore(dbPath);
+  try {
+    seed.clear();
+    const insert = seed.db.prepare(
+      'INSERT INTO facts(id,category,fact_key,value,confidence,updated_at,source_session,source_entry) VALUES(?,?,?,?,?,?,?,?)'
+    );
+    seed.db.exec('BEGIN');
+    for (let i = 0; i < 3005; i++) {
+      insert.run(`exp-${i}`, 'other', `export_fact_${i}`, `Export value ${i}`, 0.9, new Date(i).toISOString(), 's', 'e');
+    }
+    seed.db.exec('COMMIT');
+  } finally { seed.close(); }
+
+  const origNow = Date.now;
+  const h = harness();
+  try {
+    Date.now = () => 1765000000000;
+    await command(h, 'export');
+    await command(h, 'export');
+
+    const exportedPaths = h.notifications
+      .filter((n) => n.startsWith('Memory exported: '))
+      .map((n) => n.split('Memory exported: ')[1]);
+    assert.equal(exportedPaths.length, 2, 'two same-millisecond exports should both succeed');
+    assert.notEqual(exportedPaths[0], exportedPaths[1], 'same-millisecond export paths must be distinct');
+    for (const p of exportedPaths) {
+      assert.match(p, /user-memory-export-1765000000000-[0-9a-f]{8}\.json$/);
+      assert.ok(existsSync(p));
+      assert.equal(statSync(p).mode & 0o777, 0o600);
+      const parsed = JSON.parse(readFileSync(p, 'utf8'));
+      assert.equal(parsed.facts.length, 3005, 'export must not truncate at 3,000 facts');
+    }
+  } finally {
+    Date.now = origNow;
+    await invoke(h, 'session_shutdown');
+    const cleanup = new MemoryStore(dbPath);
+    try { cleanup.clear(); } finally { cleanup.close(); }
   }
 });
 
