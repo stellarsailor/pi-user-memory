@@ -20,7 +20,13 @@ const defaults = {
 function getConfig() {
   try {
     const data = existsSync(CONFIG) ? JSON.parse(readFileSync(CONFIG, 'utf8')) : {};
-    return { ...defaults, ...(data && typeof data === 'object' ? data : {}) };
+    const overrides = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+    return {
+      ...defaults, ...overrides,
+      // Only explicit JSON booleans may opt out of local-only or opt into sensitive capture.
+      localOnly: overrides.localOnly !== false,
+      allowSensitive: overrides.allowSensitive === true,
+    };
   } catch { return { ...defaults }; }
 }
 function isLocalModel(model: { baseUrl?: string } | null | undefined) {
