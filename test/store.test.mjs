@@ -48,6 +48,52 @@ test('pause is persisted and export omits source transcript contents',()=>{
  const backup=db.export();assert.equal(backup.facts.length,1);assert.equal(JSON.stringify(backup).includes('raw transcript'),false);db.close();
 });
 
+test('explicit forget searches beyond 3,000 facts by category/key and atomically forgets bulk matches across the boundary',()=>{
+ const db=setup();
+ try {
+  const insert=db.db.prepare("INSERT INTO facts(id,category,fact_key,value,confidence,updated_at,source_session,source_entry) VALUES(?,?,?,?,?,?,?,?)");
+  db.db.exec('BEGIN');
+  for(let i=0;i<3040;i++) {
+   const value = i===0
+    ? 'Old unique memory'
+    : ((i>=1 && i<=20) || (i>=3020 && i<=3039))
+     ? `Bulk archival phrase ${i}`
+     : 'Other memory';
+   insert.run(String(i),'other','fact_'+i,value,0.9,new Date(i).toISOString(),'s','e');
+  }
+  db.db.exec('COMMIT');
+
+  assert.equal(db.facts().length,3000);
+  assert.equal(db.facts(null).length,3040);
+  assert.equal(db.facts().some(f=>f.key==='fact_0'),false);
+  assert.equal(db.facts().some(f=>f.key==='fact_1'),false);
+  assert.equal(db.facts().some(f=>f.key==='fact_3039'),true);
+
+  assert.deepEqual(db.findMatches('OLD UNIQUE MEMORY').map(f=>f.key),['fact_0']);
+  assert.deepEqual(db.findMatches('other/Fact 0').map(f=>f.key),['fact_0']);
+  assert.equal(db.forget('other/fact_0'),1);
+  assert.equal(db.count(),3039);
+  assert.equal(db.findMatches('Old unique memory').length,0);
+  assert.equal(db.apply([{action:'upsert',category:'other',key:'fact_0',value:'Old unique memory',confidence:0.9}],src).upserted,0);
+
+  const bulkMatches=db.findMatches('BULK ARCHIVAL PHRASE');
+  assert.equal(bulkMatches.length,40);
+  assert.equal(db.forget('bulk archival phrase'),40);
+  assert.equal(db.count(),2999);
+  assert.equal(db.findMatches('bulk archival phrase').length,0);
+  assert.equal(db.db.prepare('SELECT count(*) AS n FROM tombstones').get().n,41);
+  for(let i=1;i<=20;i++) {
+   assert.ok(db.db.prepare('SELECT 1 FROM tombstones WHERE category=? AND fact_key=?').get('other',`fact_${i}`));
+  }
+  for(let i=3020;i<=3039;i++) {
+   assert.ok(db.db.prepare('SELECT 1 FROM tombstones WHERE category=? AND fact_key=?').get('other',`fact_${i}`));
+  }
+  for(const i of [1,20,3020,3039]) {
+   assert.equal(db.apply([{action:'upsert',category:'other',key:`fact_${i}`,value:`Bulk archival phrase ${i}`,confidence:0.9}],src).upserted,0);
+  }
+ } finally { db.close(); }
+});
+
 test('clear tombstones every stored fact beyond the context limit',()=>{
  const db=setup();
  try {
@@ -81,6 +127,8 @@ test('apply rejects non-string and malformed keys and normalizes valid keys',()=
   const okRes=db.apply([{action:'upsert',category:'preferences',key:'Preferred Language',value:'Prefers TypeScript',confidence:0.9}],src);
   assert.deepEqual(okRes,{upserted:1,forgotten:0,skipped:0});
   assert.deepEqual(db.facts().map(f=>({category:f.category,key:f.key,value:f.value})),[{category:'preferences',key:'preferred_language',value:'Prefers TypeScript'}]);
+  assert.deepEqual(db.findMatches('preferences/Preferred Language').map(f=>f.key),['preferred_language']);
+  assert.deepEqual(db.findMatches('language').map(f=>f.key),['preferred_language']);
  } finally { db.close(); }
 });
 

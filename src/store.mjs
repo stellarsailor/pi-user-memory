@@ -77,7 +77,8 @@ export class MemoryStore {
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
   facts(limit=MAX_FACTS) {
-    return this.db.prepare('SELECT id,category,fact_key AS key,value,importance,confidence,updated_at AS updatedAt,source_session AS sourceSession,source_entry AS sourceEntry FROM facts ORDER BY updated_at DESC LIMIT ?').all(limit);
+    const sql='SELECT id,category,fact_key AS key,value,importance,confidence,updated_at AS updatedAt,source_session AS sourceSession,source_entry AS sourceEntry FROM facts ORDER BY updated_at DESC';
+    return limit===null ? this.db.prepare(sql).all() : this.db.prepare(`${sql} LIMIT ?`).all(limit);
   }
   count() { return this.db.prepare('SELECT count(*) AS n FROM facts').get().n; }
   apply(operations, source, options={}) {
@@ -121,13 +122,47 @@ export class MemoryStore {
       return result;
     } catch(e) {this.db.exec('ROLLBACK');throw e;}
   }
+  findMatches(term) {
+    const raw=String(term ?? '').trim();
+    const query=raw.toLowerCase();
+    if(!query) return [];
+    const slash=raw.indexOf('/');
+    let normalizedCategoryKey='';
+    if (slash>0) {
+      const cat=raw.slice(0,slash).normalize('NFKC').trim().toLowerCase();
+      const key=normalizeKey(raw.slice(slash+1));
+      if (cat && key) normalizedCategoryKey=`${cat}/${key}`;
+    }
+    const normalizedQuery=raw.normalize('NFKC').toLowerCase().replace(/\s+/g,'_');
+    // The recall limit must not restrict explicit user deletion.
+    return this.facts(null).filter(f => {
+      const fullKey=`${f.category}/${f.key}`.toLowerCase();
+      const normalizedFullKey=`${f.category.toLowerCase()}/${normalizeKey(f.key)}`;
+      const keyLower=f.key.toLowerCase();
+      const valueLower=f.value.toLowerCase();
+      return fullKey===query
+        || (normalizedCategoryKey!=='' && (fullKey===normalizedCategoryKey || normalizedFullKey===normalizedCategoryKey))
+        || keyLower.includes(query)
+        || (normalizedQuery!=='' && normalizeKey(f.key).includes(normalizedQuery))
+        || valueLower.includes(query);
+    });
+  }
   forget(term) {
-    const query=String(term).trim().toLowerCase();
-    if(!query) return 0;
-    const found=this.facts().filter(f => f.key.toLowerCase()===query || `${f.category}/${f.key}`.toLowerCase()===query || f.value.toLowerCase().includes(query));
-    if(!found.length) return 0;
-    for(const f of found) this.apply([{action:'forget',category:f.category,key:f.key}],{sessionId:'manual',entryId:'command'});
-    return found.length;
+    if(!String(term ?? '').trim()) return 0;
+    const removedAt=new Date().toISOString();
+    const tombstone=this.db.prepare('INSERT OR REPLACE INTO tombstones(category, fact_key, removed_at) VALUES (?, ?, ?)');
+    const remove=this.db.prepare('DELETE FROM facts WHERE id = ?');
+    let deleted=0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const found=this.findMatches(term);
+      for(const f of found) {
+        tombstone.run(f.category,f.key,removedAt);
+        deleted+=Number(remove.run(f.id).changes);
+      }
+      this.db.exec('COMMIT');
+      return deleted;
+    } catch(e) {this.db.exec('ROLLBACK');throw e;}
   }
   context(query='',maxChars=5000) {
     const all=this.facts();
