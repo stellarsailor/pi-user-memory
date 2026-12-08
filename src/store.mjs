@@ -11,6 +11,9 @@ const MAX_FACTS = 3000;
 export function normalizeKey(key) {
   return String(key ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/g, '_').slice(0, 120);
 }
+export function isValidKey(key) {
+  return typeof key === 'string' && /^[a-z][a-z0-9_]{1,119}$/.test(key);
+}
 export function safeValue(value) {
   const s = String(value ?? '').trim();
   return s.length > 0 && s.length <= 600 && !SENSITIVE.test(s) && !ATTACK.test(s);
@@ -84,15 +87,18 @@ export class MemoryStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const op of operations.slice(0,30)) {
-        if (!op || !CATEGORIES.has(op.category)) {result.skipped++;continue;}
+        if (!op || !CATEGORIES.has(op.category) || typeof op.key !== 'string') {result.skipped++;continue;}
         const key=normalizeKey(op.key);
-        if (!key || key.length < 2 || key.length > 120) {result.skipped++;continue;}
         if (op.action === 'forget') {
-          this.db.prepare('DELETE FROM facts WHERE category=? AND fact_key=?').run(op.category,key);
-          this.db.prepare('INSERT INTO tombstones(category,fact_key,removed_at) VALUES(?,?,?) ON CONFLICT(category,fact_key) DO UPDATE SET removed_at=excluded.removed_at').run(op.category,key,recordedAt);
+          const rawKey=op.key.trim();
+          const hasFact=(candidate)=>candidate.length>0 && !!this.db.prepare('SELECT 1 FROM facts WHERE category=? AND fact_key=?').get(op.category,candidate);
+          const forgetKey=hasFact(key)?key:(rawKey!==key && hasFact(rawKey)?rawKey:(isValidKey(key)?key:''));
+          if (!forgetKey) {result.skipped++;continue;}
+          this.db.prepare('DELETE FROM facts WHERE category=? AND fact_key=?').run(op.category,forgetKey);
+          this.db.prepare('INSERT INTO tombstones(category,fact_key,removed_at) VALUES(?,?,?) ON CONFLICT(category,fact_key) DO UPDATE SET removed_at=excluded.removed_at').run(op.category,forgetKey,recordedAt);
           result.forgotten++;continue;
         }
-        if (op.action !== 'upsert' || typeof op.value !== 'string' || !safeValue(op.value) || (op.sensitive === true && !allowSensitive)) {result.skipped++;continue;}
+        if (op.action !== 'upsert' || !isValidKey(key) || typeof op.value !== 'string' || !safeValue(op.value) || (op.sensitive === true && !allowSensitive)) {result.skipped++;continue;}
         // Unconfirmed, low-quality extraction is not durable memory.
         if (typeof op.confidence !== 'number' || !Number.isFinite(op.confidence) || op.confidence < 0.6 || op.confidence > 1) {result.skipped++;continue;}
         const tombstone=this.db.prepare('SELECT 1 FROM tombstones WHERE category=? AND fact_key=?').get(op.category,key);
@@ -155,9 +161,8 @@ export class MemoryStore {
   clear() {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      for(const f of this.facts()) {
-        this.db.prepare('INSERT OR REPLACE INTO tombstones(category,fact_key,removed_at) VALUES(?,?,?)').run(f.category,f.key,new Date().toISOString());
-      }
+      this.db.prepare(`INSERT OR REPLACE INTO tombstones(category,fact_key,removed_at)
+        SELECT category,fact_key,? FROM facts`).run(new Date().toISOString());
       this.db.exec('DELETE FROM facts'); this.db.exec('COMMIT');
     } catch(e){this.db.exec('ROLLBACK');throw e;}
   }
