@@ -446,4 +446,57 @@ test('session_shutdown during in-flight recall and indexing completes cleanly wi
   }
 });
 
+test('/user-memory forget confirms with full unbounded match count and forgets rows older than 3,000 facts', async () => {
+  const dbPath = join(dir, 'memory.sqlite');
+  const seed = new MemoryStore(dbPath);
+  let beforeCount;
+  try {
+    const insert = seed.db.prepare(
+      'INSERT INTO facts(id,category,fact_key,value,confidence,updated_at,source_session,source_entry) VALUES(?,?,?,?,?,?,?,?)'
+    );
+    seed.db.exec('BEGIN');
+    for (let i = 0; i < 3040; i++) {
+      const value = ((i >= 0 && i < 20) || (i >= 3020 && i < 3040))
+        ? `extension-unbounded-forget-target ${i}`
+        : `filler fact ${i}`;
+      insert.run(`ext-bulk-${i}`, 'other', `ext_fact_${i}`, value, 0.9, new Date(i).toISOString(), 's', 'e');
+    }
+    seed.db.exec('COMMIT');
+    beforeCount = seed.count();
+    assert.equal(seed.facts().some((f) => f.key === 'ext_fact_0'), false);
+    assert.equal(seed.facts().some((f) => f.key === 'ext_fact_3039'), true);
+  } finally {
+    seed.close();
+  }
+
+  const confirms = [];
+  const h = harness();
+  h.ctx.ui.confirm = async (title, message) => {
+    confirms.push({ title, message });
+    return true;
+  };
+  try {
+    await command(h, 'forget extension-unbounded-forget-target');
+    assert.equal(confirms.length, 1);
+    assert.equal(confirms[0].title, 'Forget memories?');
+    assert.equal(confirms[0].message, 'Delete 40 matching facts?');
+    assert.ok(h.notifications.some((n) => n === '40 fact(s) forgotten. Original Pi transcripts are NOT deleted.'));
+  } finally {
+    await invoke(h, 'session_shutdown');
+  }
+
+  const verify = new MemoryStore(dbPath);
+  try {
+    assert.equal(verify.count(), beforeCount - 40);
+    assert.equal(verify.findMatches('extension-unbounded-forget-target').length, 0);
+    assert.equal(verify.facts(null).some((f) => f.key === 'ext_fact_0'), false);
+    assert.equal(verify.facts(null).some((f) => f.key === 'ext_fact_3039'), false);
+    for (const i of [0, 19, 3020, 3039]) {
+      assert.ok(verify.db.prepare('SELECT 1 FROM tombstones WHERE category=? AND fact_key=?').get('other', `ext_fact_${i}`));
+    }
+  } finally {
+    verify.close();
+  }
+});
+
 test.after(() => { rmSync(dir, { recursive: true, force: true }); });
