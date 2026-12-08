@@ -89,7 +89,7 @@ export class MemoryStore {
     const cap = Number.isFinite(limit) ? Math.max(0, Math.min(120, Math.floor(limit))) : 120;
     const rows = this.db.prepare('SELECT id,category,fact_key AS key,value,importance,confidence,updated_at AS updatedAt,source_session AS sourceSession,source_entry AS sourceEntry FROM facts ORDER BY updated_at DESC, id ASC').iterate();
     for (const fact of rows) {
-      if (![fact.category, fact.key, fact.value, `${fact.category}/${fact.key}`].some(field => normalize(field).includes(needle))) continue;
+      if (![`${fact.category}/${fact.key}`, fact.value].some(field => normalize(field).includes(needle))) continue;
       total++;
       if (matches.length < cap) matches.push(fact);
     }

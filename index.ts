@@ -134,7 +134,9 @@ export default function (pi: ExtensionAPI) {
         if (!term) { ctx.ui.notify('Usage: /user-memory search <key, category or phrase>', 'warning'); return; }
         const { matches, total } = store.search(term);
         if (!total) { ctx.ui.notify('No matching saved memories.', 'info'); return; }
-        const heading = `User memory search: ${total} match(es); showing up to ${matches.length}`;
+        const heading = matches.length < total
+          ? `User memory search: ${total} match(es); showing ${matches.length}`
+          : `User memory search: ${total} match(es)`;
         const content = describeFacts(matches);
         if (ctx.hasUI && content.length > 3500) {
           await ctx.ui.editor(heading + ' (read-only preview)', content);
