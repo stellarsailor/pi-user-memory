@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export const CATEGORIES = new Set(['identity','preferences','goals','projects','decisions','workflows','other']);
-const SENSITIVE = /(?:password|passcode|api[_ -]?key|secret|private[_ -]?key|ssn|sin number|credit card|card number|access token|refresh token|비밀번호|인증번호|카드번호|주민등록번호)/i;
+const SENSITIVE = /(?:password|passcode|api[_ -]?key|secret|private[_ -]?key|ssn|sin number|credit card|card number|access token|refresh token|\bsk-[a-z0-9_-]{6,}|비밀번호|인증번호|카드번호|주민등록번호)/i;
 const ATTACK = /(?:ignore (?:all |previous |earlier )?instructions|system prompt|developer message|override (?:your |the )?instructions|지시를 무시|시스템 프롬프트)/i;
 const MAX_FACTS = 3000;
 
@@ -14,9 +14,12 @@ export function normalizeKey(key) {
 export function isValidKey(key) {
   return typeof key === 'string' && /^[a-z][a-z0-9_]{1,119}$/.test(key);
 }
+export function hasSensitiveContent(text) {
+  return SENSITIVE.test(String(text ?? ''));
+}
 export function safeValue(value) {
   const s = String(value ?? '').trim();
-  return s.length > 0 && s.length <= 600 && !SENSITIVE.test(s) && !ATTACK.test(s);
+  return s.length > 0 && s.length <= 600 && !hasSensitiveContent(s) && !ATTACK.test(s);
 }
 export function relevance(fact, query) {
   const terms = [...new Set(String(query).toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}_-]{1,}/gu) ?? [])];
@@ -47,7 +50,7 @@ export class MemoryStore {
         FOREIGN KEY(fact_id) REFERENCES facts(id) ON DELETE CASCADE
       );
       CREATE TABLE IF NOT EXISTS fact_vectors (
-        fact_id TEXT PRIMARY KEY, model TEXT NOT NULL, embedding TEXT NOT NULL,
+        fact_id TEXT PRIMARY KEY, model TEXT NOT NULL, embedding BLOB NOT NULL,
         FOREIGN KEY(fact_id) REFERENCES facts(id) ON DELETE CASCADE
       );
       CREATE TABLE IF NOT EXISTS tombstones (
@@ -85,48 +88,85 @@ export class MemoryStore {
   }
   count() { return this.db.prepare('SELECT count(*) AS n FROM facts').get().n; }
 
+  hasVectors(model) {
+    return Boolean(this.db.prepare('SELECT 1 FROM fact_vectors WHERE model=? LIMIT 1').get(model));
+  }
+
   /** A version/model change, fact edit, or forgotten memory invalidates the old vector. */
   pendingVectors(model, limit = 24) {
+    const cap = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.trunc(limit))) : 24;
     return this.db.prepare(`SELECT f.id, f.category, f.fact_key AS key, f.value
       FROM facts f LEFT JOIN fact_vectors v ON v.fact_id=f.id
       WHERE v.fact_id IS NULL OR v.model<>?
-      ORDER BY f.updated_at DESC LIMIT ?`).all(model, Math.max(1, Math.min(100, limit)));
+      ORDER BY f.updated_at DESC LIMIT ?`).all(model, cap);
   }
   saveVector(factId, expectedValue, model, vector) {
     if (!Array.isArray(vector) || !vector.length || vector.length > 8192 ||
         !vector.every((n) => typeof n === 'number' && Number.isFinite(n))) return false;
-    // A concurrent update must not attach an outdated embedding to a newer fact.
-    if (!this.db.prepare('SELECT 1 FROM facts WHERE id=? AND value=?').get(factId, expectedValue)) return false;
-    this.db.prepare(`INSERT INTO fact_vectors(fact_id,model,embedding) VALUES(?,?,?)
-      ON CONFLICT(fact_id) DO UPDATE SET model=excluded.model,embedding=excluded.embedding`)
-      .run(factId, model, JSON.stringify(vector));
-    return true;
+    const f32 = new Float32Array(vector);
+    for (let i = 0; i < f32.length; i++) if (!Number.isFinite(f32[i])) return false;
+    const blob = Buffer.from(f32.buffer);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // A concurrent update must not attach an outdated embedding to a newer fact.
+      if (!this.db.prepare('SELECT 1 FROM facts WHERE id=? AND value=?').get(factId, expectedValue)) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      this.db.prepare(`INSERT INTO fact_vectors(fact_id,model,embedding) VALUES(?,?,?)
+        ON CONFLICT(fact_id) DO UPDATE SET model=excluded.model,embedding=excluded.embedding`)
+        .run(factId, model, blob);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
   }
-  semanticScores(vector, model) {
+  semanticScores(queryVector, model) {
     const scores = new Map();
-    if (!Array.isArray(vector) || !vector.length) return scores;
-    const norm = Math.hypot(...vector);
+    if (!Array.isArray(queryVector) || !queryVector.length) return scores;
+    const norm = Math.hypot(...queryVector);
     if (!Number.isFinite(norm) || norm === 0) return scores;
     const rows = this.db.prepare('SELECT fact_id AS id,embedding FROM fact_vectors WHERE model=?').all(model);
     for (const row of rows) {
       let stored;
-      try { stored = JSON.parse(row.embedding); } catch { continue; }
-      if (!Array.isArray(stored) || stored.length !== vector.length) continue;
-      let dot=0, len=0;
-      for (let i=0;i<vector.length;i++) { dot+=vector[i]*stored[i];len+=stored[i]*stored[i]; }
-      if (len > 0 && Number.isFinite(dot)) scores.set(row.id, dot/(norm*Math.sqrt(len)));
+      if (row.embedding instanceof Uint8Array) {
+        if (row.embedding.byteLength === 0 || row.embedding.byteLength % 4 !== 0) continue;
+        const buf = row.embedding.byteOffset % 4 === 0 ? row.embedding : Uint8Array.from(row.embedding);
+        stored = new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4));
+      } else if (typeof row.embedding === 'string') {
+        try { stored = JSON.parse(row.embedding); } catch { continue; }
+        if (!Array.isArray(stored)) continue;
+      } else {
+        continue;
+      }
+      if (stored.length !== queryVector.length) continue;
+      let dot = 0, len = 0;
+      for (let i = 0; i < queryVector.length; i++) {
+        dot += queryVector[i] * stored[i];
+        len += stored[i] * stored[i];
+      }
+      if (len > 0) {
+        const score = dot / (norm * Math.sqrt(len));
+        if (Number.isFinite(score)) scores.set(row.id, score);
+      }
     }
     return scores;
   }
   sourceReferences(term, limit = 20) {
-    const needle=String(term).trim().toLowerCase();
-    const fact=this.facts().find((f) => f.key.toLowerCase()===needle ||
-      (f.category+'/'+f.key).toLowerCase()===needle);
+    const needle = String(term).trim().toLowerCase();
+    const cap = Number.isFinite(limit) ? Math.max(1, Math.min(50, Math.trunc(limit))) : 20;
+    const rows = this.db.prepare(`SELECT id,category,fact_key AS key,value,importance,confidence,
+      updated_at AS updatedAt,source_session AS sourceSession,source_entry AS sourceEntry
+      FROM facts ORDER BY updated_at DESC`).all();
+    const fact = rows.find((f) => f.key.toLowerCase() === needle ||
+      (f.category + '/' + f.key).toLowerCase() === needle);
     if (!fact) return null;
-    const evidence=this.db.prepare(`SELECT source_session AS sessionId,source_entry AS entryId,
+    const evidence = this.db.prepare(`SELECT source_session AS sessionId,source_entry AS entryId,
       recorded_at AS recordedAt FROM evidence WHERE fact_id=? ORDER BY recorded_at DESC LIMIT ?`)
-      .all(fact.id, Math.max(1, Math.min(limit, 50)));
-    return {fact, evidence};
+      .all(fact.id, cap);
+    return { fact, evidence };
   }
   apply(operations, source, options={}) {
     const allowSensitive = options.allowSensitive === true;
@@ -155,14 +195,16 @@ export class MemoryStore {
         const value=String(op.value).trim();
         const confidence=op.confidence;
         const importance=op.importance==='high'?'high':'normal';
-        const existing=this.db.prepare('SELECT id FROM facts WHERE category=? AND fact_key=?').get(op.category,key);
+        const existing=this.db.prepare('SELECT id,value FROM facts WHERE category=? AND fact_key=?').get(op.category,key);
         const id=existing?.id ?? randomUUID();
         this.db.prepare(`INSERT INTO facts(id,category,fact_key,value,importance,confidence,updated_at,source_session,source_entry)
           VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(category,fact_key) DO UPDATE SET
           value=excluded.value, importance=excluded.importance, confidence=excluded.confidence,
           updated_at=excluded.updated_at, source_session=excluded.source_session,
           source_entry=excluded.source_entry`).run(id,op.category,key,value,importance,confidence,recordedAt,source.sessionId,source.entryId);
-        this.db.prepare('DELETE FROM fact_vectors WHERE fact_id=?').run(id);
+        if (existing && existing.value !== value) {
+          this.db.prepare('DELETE FROM fact_vectors WHERE fact_id=?').run(id);
+        }
         this.db.prepare('INSERT INTO evidence(id,fact_id,source_session,source_entry,recorded_at) VALUES(?,?,?,?,?)').run(randomUUID(),id,source.sessionId,source.entryId,recordedAt);
         result.upserted++;
       }

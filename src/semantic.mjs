@@ -3,11 +3,13 @@
  * No network calls unless embeddings.enabled is explicitly set.
  */
 export function embeddingSettings(config = {}) {
-  const raw = config.embeddings && typeof config.embeddings === 'object' ? config.embeddings : {};
+  const raw = config && typeof config === 'object' && config.embeddings && typeof config.embeddings === 'object' && !Array.isArray(config.embeddings)
+    ? config.embeddings
+    : {};
   return {
     enabled: raw.enabled === true,
-    baseUrl: raw.baseUrl || 'http://127.0.0.1:11434/v1',
-    model: raw.model || 'qwen3-embedding:0.6b',
+    baseUrl: typeof raw.baseUrl === 'string' && raw.baseUrl.trim() ? raw.baseUrl.trim() : 'http://127.0.0.1:11434/v1',
+    model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : 'qwen3-embedding:0.6b',
   };
 }
 
@@ -32,7 +34,7 @@ async function parseBoundedJSON(response) {
   if (typeof response.body?.getReader !== 'function') {
     // Supports non-streaming test adapters as well as custom fetch implementations.
     const data = await response.json();
-    if (JSON.stringify(data).length > MAX_RESPONSE_BYTES) throw new Error('Embedding response too large');
+    if ((JSON.stringify(data) ?? '').length > MAX_RESPONSE_BYTES) throw new Error('Embedding response too large');
     return data;
   }
   const reader = response.body.getReader();
@@ -44,7 +46,7 @@ async function parseBoundedJSON(response) {
       if (done) break;
       total += value.byteLength;
       if (total > MAX_RESPONSE_BYTES) {
-        await reader.cancel();
+        await reader.cancel().catch(() => {});
         throw new Error('Embedding response too large');
       }
       chunks.push(value);
@@ -64,7 +66,7 @@ export async function embedTexts(texts, config, fetchImpl = fetch, { timeoutMs =
   }
   const settings = embeddingSettings(config);
   if (!settings.enabled) return [];
-  const response = await fetchImpl(endpointFor(settings.baseUrl, config.localOnly !== false), {
+  const response = await fetchImpl(endpointFor(settings.baseUrl, config?.localOnly !== false), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     // Do not allow a loopback server to redirect private text to a remote host.
@@ -72,10 +74,16 @@ export async function embedTexts(texts, config, fetchImpl = fetch, { timeoutMs =
     body: JSON.stringify({ model: settings.model, input: texts }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!response.ok) throw new Error('Embedding server returned HTTP ' + response.status);
+  if (!response.ok) {
+    await response.body?.cancel?.().catch(() => {});
+    throw new Error('Embedding server returned HTTP ' + response.status);
+  }
   const payload = await parseBoundedJSON(response);
   if (!Array.isArray(payload?.data) || payload.data.length !== texts.length) {
     throw new Error('Embedding server returned an unexpected result count');
+  }
+  if (!payload.data.every((item) => item && typeof item === 'object' && Number.isInteger(item.index))) {
+    throw new Error('Embedding server returned an invalid vector');
   }
   const ordered = [...payload.data].sort((a, b) => a.index - b.index);
   const vectors = ordered.map((item, i) => {
