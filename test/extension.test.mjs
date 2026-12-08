@@ -100,7 +100,6 @@ test('does not transmit user messages when localOnly blocks a remote model', asy
   await invoke(h, 'session_shutdown');
 });
 
-<<<<<<< HEAD
 test('malformed localOnly values and array config fail closed while explicit false allows remote extraction', async () => {
   const config = join(dir, 'config.json');
   const blockedPayloads = [

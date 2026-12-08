@@ -62,7 +62,6 @@ test('clear tombstones every stored fact beyond the context limit',()=>{
  } finally { db.close(); }
 });
 
-<<<<<<< HEAD
 test('apply rejects non-string and malformed keys and normalizes valid keys',()=>{
  const db=setup();
  try {
