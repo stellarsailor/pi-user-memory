@@ -151,9 +151,8 @@ export class MemoryStore {
   clear() {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      for(const f of this.facts()) {
-        this.db.prepare('INSERT OR REPLACE INTO tombstones(category,fact_key,removed_at) VALUES(?,?,?)').run(f.category,f.key,new Date().toISOString());
-      }
+      this.db.prepare(`INSERT OR REPLACE INTO tombstones(category,fact_key,removed_at)
+        SELECT category,fact_key,? FROM facts`).run(new Date().toISOString());
       this.db.exec('DELETE FROM facts'); this.db.exec('COMMIT');
     } catch(e){this.db.exec('ROLLBACK');throw e;}
   }

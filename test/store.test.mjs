@@ -47,3 +47,17 @@ test('pause is persisted and export omits source transcript contents',()=>{
  db.apply([{action:'upsert',category:'other',key:'timezone',value:'America/Toronto',confidence:0.95}],src);
  const backup=db.export();assert.equal(backup.facts.length,1);assert.equal(JSON.stringify(backup).includes('raw transcript'),false);db.close();
 });
+
+test('clear tombstones every stored fact beyond the context limit',()=>{
+ const db=setup();
+ try {
+  const insert=db.db.prepare("INSERT INTO facts(id,category,fact_key,value,confidence,updated_at,source_session,source_entry) VALUES(?,?,?,?,?,?,?,?)");
+  db.db.exec('BEGIN');
+  for(let i=0;i<3001;i++) insert.run(String(i),'other','fact_'+i,'Durable fact',0.9,new Date(i).toISOString(),'s','e');
+  db.db.exec('COMMIT');
+  db.clear();
+  assert.equal(db.count(),0);
+  assert.equal(db.db.prepare('SELECT count(*) AS n FROM tombstones').get().n,3001);
+  assert.equal(db.apply([{action:'upsert',category:'other',key:'fact_0',value:'Durable fact',confidence:0.9}],src).upserted,0);
+ } finally { db.close(); }
+});
