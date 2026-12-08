@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MemoryStore } from '../src/store.mjs';
-import { collectEntries, parseOperations, makePrompt } from '../src/extractor.mjs';
+import { collectEntries, parseOperations, makePrompt, textOfAssistant } from '../src/extractor.mjs';
 const src={sessionId:'session-1',entryId:'entry-1'};
 function setup(){return new MemoryStore();}
 test('upsert, update, global context and provenance',()=>{
@@ -60,4 +60,58 @@ test('clear tombstones every stored fact beyond the context limit',()=>{
   assert.equal(db.db.prepare('SELECT count(*) AS n FROM tombstones').get().n,3001);
   assert.equal(db.apply([{action:'upsert',category:'other',key:'fact_0',value:'Durable fact',confidence:0.9}],src).upserted,0);
  } finally { db.close(); }
+});
+
+test('collectEntries handles null branch entries and malformed content blocks safely', () => {
+ const branch = [
+  null,
+  undefined,
+  { type: 'message', id: 'plain', message: { role: 'user', content: 'Plain user text' } },
+  { type: 'message', id: 'non-array', message: { role: 'user', content: { type: 'text', text: 'not an array' } } },
+  {
+   type: 'message',
+   id: 'mixed',
+   message: {
+    role: 'user',
+    content: [
+     null,
+     'raw string',
+     42,
+     { type: 'image', data: 'abc' },
+     { type: 'text', text: null },
+     { type: 'text', text: 123 },
+     { type: 'text', text: 'First valid block' },
+     { type: 'text', text: 'Second valid block' },
+    ],
+   },
+  },
+ ];
+ const collected = collectEntries(branch, 'session-1', () => false);
+ assert.deepEqual(collected, [
+  { id: 'plain', sessionId: 'session-1', text: 'Plain user text' },
+  { id: 'non-array', sessionId: 'session-1', text: '' },
+  { id: 'mixed', sessionId: 'session-1', text: 'First valid block\nSecond valid block' },
+ ]);
+});
+
+test('textOfAssistant extracts valid text blocks safely and throws on terminal stop reasons', () => {
+ assert.equal(
+  textOfAssistant({
+   content: [
+    null,
+    { type: 'thinking', thinking: 'internal' },
+    { type: 'toolCall', name: 'read_file' },
+    { type: 'text', text: null },
+    { type: 'text', text: 123 },
+    { type: 'text', text: '{"operations":' },
+    { type: 'text', text: '[]}' },
+   ],
+  }),
+  '{"operations":\n[]}'
+ );
+ assert.equal(textOfAssistant({ content: '{"operations":[]}' }), '{"operations":[]}');
+ assert.equal(textOfAssistant(null), '');
+ assert.throws(() => textOfAssistant({ stopReason: 'error', errorMessage: 'provider boom' }), /provider boom/);
+ assert.throws(() => textOfAssistant({ stopReason: 'aborted' }), /Model stopped: aborted/);
+ assert.throws(() => textOfAssistant({ stopReason: 'length' }), /Model stopped: length/);
 });

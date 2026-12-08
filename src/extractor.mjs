@@ -29,14 +29,22 @@ export function parseOperations(text, allowedEntries) {
   return accepted;
 }
 
+function extractTextContent(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block) => Boolean(block) && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
 export function collectEntries(branch, sessionId, seen, maxCount = 6) {
-  return branch.filter((entry) => entry.type === 'message' && entry.message?.role === 'user' && !seen(sessionId, entry.id))
+  return branch.filter((entry) => entry?.type === 'message' && entry.message?.role === 'user' && !seen(sessionId, entry.id))
     .slice(0, maxCount)
     .map((entry) => ({
       id: entry.id,
       sessionId,
-      text: (typeof entry.message.content === 'string' ? entry.message.content
-        : Array.isArray(entry.message.content) ? entry.message.content.filter((item) => item.type === 'text').map((item) => item.text).join('\n') : '').slice(0, 4000),
+      text: extractTextContent(entry.message.content).slice(0, 4000),
     }));
 }
 
@@ -51,5 +59,5 @@ export function textOfAssistant(message) {
   if (message?.stopReason === 'error' || message?.stopReason === 'aborted' || message?.stopReason === 'length') {
     throw new Error(message.errorMessage || `Model stopped: ${message.stopReason}`);
   }
-  return Array.isArray(message?.content) ? message.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n') : '';
+  return extractTextContent(message?.content);
 }
