@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MemoryStore } from '../src/store.mjs';
-import { collectEntries, parseOperations, makePrompt } from '../src/extractor.mjs';
+import { MemoryStore, isValidKey } from '../src/store.mjs';
+import { collectEntries, parseOperations, makePrompt, textOfAssistant } from '../src/extractor.mjs';
 const src={sessionId:'session-1',entryId:'entry-1'};
 function setup(){return new MemoryStore();}
 test('upsert, update, global context and provenance',()=>{
@@ -68,4 +68,116 @@ test('search is Unicode-normalized, literal, bounded and read-only',()=>{
   assert.equal(db.search('preferences',0).total,2);
   assert.equal(db.count(),3);
  } finally {db.close();}
+});
+
+test('clear tombstones every stored fact beyond the context limit',()=>{
+ const db=setup();
+ try {
+  const insert=db.db.prepare("INSERT INTO facts(id,category,fact_key,value,confidence,updated_at,source_session,source_entry) VALUES(?,?,?,?,?,?,?,?)");
+  db.db.exec('BEGIN');
+  for(let i=0;i<3001;i++) insert.run(String(i),'other','fact_'+i,'Durable fact',0.9,new Date(i).toISOString(),'s','e');
+  db.db.exec('COMMIT');
+  db.clear();
+  assert.equal(db.count(),0);
+  assert.equal(db.db.prepare('SELECT count(*) AS n FROM tombstones').get().n,3001);
+  assert.equal(db.apply([{action:'upsert',category:'other',key:'fact_0',value:'Durable fact',confidence:0.9}],src).upserted,0);
+ } finally { db.close(); }
+});
+
+test('apply rejects non-string and malformed keys and normalizes valid keys',()=>{
+ const db=setup();
+ try {
+  assert.equal(isValidKey('preferred_language'),true);
+  assert.equal(isValidKey('a/b'),false);
+  assert.equal(isValidKey(true),false);
+
+  const badKeys=[true,false,123,{},'a/b','foo]bar','1bad','a'];
+  const upsertRes=db.apply(badKeys.map(key=>({action:'upsert',category:'other',key,value:'Durable fact',confidence:0.9})),src);
+  assert.deepEqual(upsertRes,{upserted:0,forgotten:0,skipped:badKeys.length});
+  assert.equal(db.count(),0);
+
+  const forgetRes=db.apply(badKeys.map(key=>({action:'forget',category:'other',key})),src);
+  assert.deepEqual(forgetRes,{upserted:0,forgotten:0,skipped:badKeys.length});
+  assert.equal(db.db.prepare('SELECT count(*) AS n FROM tombstones').get().n,0);
+
+  const okRes=db.apply([{action:'upsert',category:'preferences',key:'Preferred Language',value:'Prefers TypeScript',confidence:0.9}],src);
+  assert.deepEqual(okRes,{upserted:1,forgotten:0,skipped:0});
+  assert.deepEqual(db.facts().map(f=>({category:f.category,key:f.key,value:f.value})),[{category:'preferences',key:'preferred_language',value:'Prefers TypeScript'}]);
+ } finally { db.close(); }
+});
+
+test('legacy non-conforming keys can still be forgotten and tombstoned',()=>{
+ const db=setup();
+ try {
+  const insert=db.db.prepare("INSERT INTO facts(id,category,fact_key,value,confidence,updated_at,source_session,source_entry) VALUES(?,?,?,?,?,?,?,?)");
+  const now=new Date().toISOString();
+
+  insert.run('legacy-1','other','legacy-hyphen/key','Legacy fact 1',0.9,now,'s','e');
+  const applyRes=db.apply([{action:'forget',category:'other',key:'legacy-hyphen/key'}],src);
+  assert.deepEqual(applyRes,{upserted:0,forgotten:1,skipped:0});
+  assert.equal(db.count(),0);
+  assert.ok(db.db.prepare('SELECT 1 FROM tombstones WHERE category=? AND fact_key=?').get('other','legacy-hyphen/key'));
+
+  insert.run('legacy-2','other','legacy-hyphen/key','Legacy fact 2',0.9,now,'s','e');
+  insert.run('legacy-3','other','Legacy-Mixed/Key','Legacy mixed-case fact',0.9,now,'s','e');
+  assert.equal(db.forget('other/legacy-hyphen/key'),1);
+  assert.equal(db.forget('other/Legacy-Mixed/Key'),1);
+  assert.equal(db.count(),0);
+  assert.ok(db.db.prepare('SELECT 1 FROM tombstones WHERE category=? AND fact_key=?').get('other','legacy-hyphen/key'));
+  assert.ok(db.db.prepare('SELECT 1 FROM tombstones WHERE category=? AND fact_key=?').get('other','Legacy-Mixed/Key'));
+ } finally { db.close(); }
+});
+
+test('collectEntries handles null branch entries and malformed content blocks safely', () => {
+ const branch = [
+  null,
+  undefined,
+  { type: 'message', id: 'plain', message: { role: 'user', content: 'Plain user text' } },
+  { type: 'message', id: 'non-array', message: { role: 'user', content: { type: 'text', text: 'not an array' } } },
+  {
+   type: 'message',
+   id: 'mixed',
+   message: {
+    role: 'user',
+    content: [
+     null,
+     'raw string',
+     42,
+     { type: 'image', data: 'abc' },
+     { type: 'text', text: null },
+     { type: 'text', text: 123 },
+     { type: 'text', text: 'First valid block' },
+     { type: 'text', text: 'Second valid block' },
+    ],
+   },
+  },
+ ];
+ const collected = collectEntries(branch, 'session-1', () => false);
+ assert.deepEqual(collected, [
+  { id: 'plain', sessionId: 'session-1', text: 'Plain user text' },
+  { id: 'non-array', sessionId: 'session-1', text: '' },
+  { id: 'mixed', sessionId: 'session-1', text: 'First valid block\nSecond valid block' },
+ ]);
+});
+
+test('textOfAssistant extracts valid text blocks safely and throws on terminal stop reasons', () => {
+ assert.equal(
+  textOfAssistant({
+   content: [
+    null,
+    { type: 'thinking', thinking: 'internal' },
+    { type: 'toolCall', name: 'read_file' },
+    { type: 'text', text: null },
+    { type: 'text', text: 123 },
+    { type: 'text', text: '{"operations":' },
+    { type: 'text', text: '[]}' },
+   ],
+  }),
+  '{"operations":\n[]}'
+ );
+ assert.equal(textOfAssistant({ content: '{"operations":[]}' }), '{"operations":[]}');
+ assert.equal(textOfAssistant(null), '');
+ assert.throws(() => textOfAssistant({ stopReason: 'error', errorMessage: 'provider boom' }), /provider boom/);
+ assert.throws(() => textOfAssistant({ stopReason: 'aborted' }), /Model stopped: aborted/);
+ assert.throws(() => textOfAssistant({ stopReason: 'length' }), /Model stopped: length/);
 });

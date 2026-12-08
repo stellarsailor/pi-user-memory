@@ -9,17 +9,25 @@ const dir = mkdtempSync(join(tmpdir(), 'pi-user-memory-'));
 process.env.PI_USER_MEMORY_DIR = dir;
 const { default: extension } = await import('../index.ts');
 
-function harness({ modelUrl = 'http://127.0.0.1:1234/v1', response = null } = {}) {
+function harness(opts = {}) {
+  const {
+    modelUrl = 'http://127.0.0.1:1234/v1',
+    response = null,
+    sessionId = 'demo-session',
+    entryId = 'entry-1',
+    content = 'I prefer light-colored minimalist interiors and dislike carpets.',
+  } = opts;
   const callbacks = new Map();
   const commands = new Map();
   const notifications = [];
   const calls = [];
+  const findCalls = [];
   const pi = {
     on(event, handler) { callbacks.set(event, handler); },
     registerCommand(name, command) { commands.set(name, command); },
   };
-  const branch = [{type: 'message', id: 'entry-1', message: {role: 'user', content: 'I prefer light-colored minimalist interiors and dislike carpets.'}}];
-  const model = { provider: 'local', id: 'example-model', baseUrl: modelUrl };
+  const branch = [{type: 'message', id: entryId, message: {role: 'user', content}}];
+  const model = 'model' in opts ? opts.model : { provider: 'local', id: 'example-model', baseUrl: modelUrl };
   const ctx = {
     hasUI: true,
     ui: {
@@ -29,19 +37,19 @@ function harness({ modelUrl = 'http://127.0.0.1:1234/v1', response = null } = {}
     },
     model,
     modelRegistry: {
-      find() { return model; },
+      find(provider, id) { findCalls.push([provider, id]); return model; },
       async complete(_model, prompt) {
         calls.push(prompt);
         return { stopReason: 'stop', content: [{type: 'text', text: response || JSON.stringify({ operations: [{
           action: 'upsert', category: 'preferences', key: 'interior_style', value: 'Prefers light minimalist interiors without carpeting',
-          confidence: 0.95, importance: 'high', sensitive: false, source_entry: 'entry-1',
+          confidence: 0.95, importance: 'high', sensitive: false, source_entry: entryId,
         }]})}] };
       },
     },
-    sessionManager: { getSessionId() { return 'demo-session'; }, getBranch() { return branch; } },
+    sessionManager: { getSessionId() { return sessionId; }, getBranch() { return branch; } },
   };
   extension(pi);
-  return { callbacks, commands, notifications, calls, ctx, branch };
+  return { callbacks, commands, notifications, calls, findCalls, ctx, branch };
 }
 
 const invoke = (h, event, ...args) => h.callbacks.get(event)(...args);
@@ -90,6 +98,139 @@ test('does not transmit user messages when localOnly blocks a remote model', asy
   await invoke(h, 'agent_settled', {aborted: false}, h.ctx);
   assert.equal(h.calls.length, 0);
   await invoke(h, 'session_shutdown');
+});
+
+test('malformed localOnly values and array config fail closed while explicit false allows remote extraction', async () => {
+  const config = join(dir, 'config.json');
+  const blockedPayloads = [
+    ...[null, 0, '', 'false', {}, []].map((localOnly) => ({ localOnly })),
+    [],
+  ];
+  try {
+    for (const [i, payload] of blockedPayloads.entries()) {
+      writeFileSync(config, JSON.stringify(payload));
+      const h = harness({
+        modelUrl: 'https://api.example.com/v1',
+        sessionId: `remote-blocked-session-${i}`,
+        entryId: `remote-blocked-entry-${i}`,
+      });
+      try {
+        await invoke(h, 'agent_settled', { aborted: false }, h.ctx);
+        assert.equal(h.calls.length, 0, JSON.stringify(payload));
+      } finally { await invoke(h, 'session_shutdown'); }
+    }
+
+    writeFileSync(config, JSON.stringify({ localOnly: false }));
+    const allowed = harness({
+      modelUrl: 'https://api.example.com/v1',
+      sessionId: 'remote-allowed-session',
+      entryId: 'remote-allowed-entry',
+    });
+    try {
+      await invoke(allowed, 'agent_settled', { aborted: false }, allowed.ctx);
+      assert.equal(allowed.calls.length, 1, 'explicit localOnly: false should allow remote extraction');
+    } finally { await invoke(allowed, 'session_shutdown'); }
+  } finally { rmSync(config, { force: true }); }
+});
+
+test('malformed truthy allowSensitive values block sensitive facts while explicit true allows non-credential ones', async () => {
+  const config = join(dir, 'config.json');
+  const sensitiveResponse = (entryId, key) => JSON.stringify({
+    operations: [{
+      action: 'upsert',
+      category: 'identity',
+      key,
+      value: 'Has a severe peanut allergy',
+      confidence: 0.95,
+      importance: 'high',
+      sensitive: true,
+      source_entry: entryId,
+    }],
+  });
+  try {
+    for (const [i, allowSensitive] of ['true', 1, {}].entries()) {
+      const entryId = `sensitive-blocked-entry-${i}`;
+      const key = `peanut_allergy_blocked_${i}`;
+      writeFileSync(config, JSON.stringify({ allowSensitive }));
+      const h = harness({
+        sessionId: `sensitive-blocked-session-${i}`,
+        entryId,
+        content: 'Please remember I have a severe peanut allergy.',
+        response: sensitiveResponse(entryId, key),
+      });
+      try {
+        await invoke(h, 'agent_settled', { aborted: false }, h.ctx);
+        assert.equal(h.calls.length, 1, `extraction should run for ${JSON.stringify(allowSensitive)}`);
+      } finally { await invoke(h, 'session_shutdown'); }
+      const memory = new MemoryStore(join(dir, 'memory.sqlite'));
+      try {
+        assert.equal(memory.facts().some((f) => f.key === key), false, JSON.stringify(allowSensitive));
+      } finally { memory.close(); }
+    }
+
+    const entryId = 'sensitive-allowed-entry';
+    const key = 'peanut_allergy_allowed';
+    writeFileSync(config, JSON.stringify({ allowSensitive: true }));
+    const allowed = harness({
+      sessionId: 'sensitive-allowed-session',
+      entryId,
+      content: 'Please remember I have a severe peanut allergy.',
+      response: sensitiveResponse(entryId, key),
+    });
+    try {
+      await invoke(allowed, 'agent_settled', { aborted: false }, allowed.ctx);
+      assert.equal(allowed.calls.length, 1);
+    } finally { await invoke(allowed, 'session_shutdown'); }
+    const memory = new MemoryStore(join(dir, 'memory.sqlite'));
+    try {
+      const stored = memory.facts().find((f) => f.key === key);
+      assert.ok(stored, 'explicit allowSensitive: true should allow non-credential sensitive fact');
+      assert.equal(stored.value, 'Has a severe peanut allergy');
+    } finally { memory.close(); }
+  } finally { rmSync(config, { force: true }); }
+});
+
+test('status reports current Pi model, configured model, and invalid memoryModel config', async () => {
+  const configPath = join(dir, 'config.json');
+  try {
+    rmSync(configPath, { force: true });
+
+    // Default memoryModel: null with ctx.model present
+    const withModel = harness();
+    await command(withModel, 'status');
+    assert.doesNotMatch(withModel.notifications[0], /undefined\/undefined/);
+    assert.match(withModel.notifications[0], /model: current Pi model \(local\/example-model\)/);
+    await invoke(withModel, 'session_shutdown');
+
+    // Default memoryModel: null with ctx.model: undefined
+    const withoutModel = harness({ model: undefined });
+    await command(withoutModel, 'status');
+    assert.doesNotMatch(withoutModel.notifications[0], /undefined\/undefined/);
+    assert.match(withoutModel.notifications[0], /model: current Pi model \(none\)/);
+    await invoke(withoutModel, 'session_shutdown');
+
+    // Valid memoryModel config
+    writeFileSync(configPath, JSON.stringify({ memoryModel: { provider: 'ollama', id: 'qwen2.5' } }));
+    const configured = harness();
+    await command(configured, 'status');
+    assert.match(configured.notifications[0], /model: ollama\/qwen2\.5/);
+    await invoke(configured, 'session_shutdown');
+
+    // Malformed non-null memoryModel configs: status reports invalid config and agent_settled fails closed
+    for (const [idx, malformed] of [{}, { provider: 'ollama' }].entries()) {
+      writeFileSync(configPath, JSON.stringify({ memoryModel: malformed }));
+      const h = harness({ sessionId: `malformed-session-${idx}` });
+      await command(h, 'status');
+      assert.match(h.notifications[0], /model: invalid memoryModel config/);
+      await invoke(h, 'agent_settled', { aborted: false }, h.ctx);
+      assert.equal(h.findCalls.length, 0);
+      assert.equal(h.calls.length, 0);
+      assert.ok(h.notifications.some((n) => n.includes('model unavailable')));
+      await invoke(h, 'session_shutdown');
+    }
+  } finally {
+    rmSync(configPath, { force: true });
+  }
 });
 
 test.after(() => { rmSync(dir, { recursive: true, force: true }); });

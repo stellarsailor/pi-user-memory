@@ -1,4 +1,4 @@
-import { CATEGORIES, normalizeKey } from './store.mjs';
+import { CATEGORIES, isValidKey, normalizeKey } from './store.mjs';
 
 /** Extract only durable, user-authored claims. The model is a fallible classifier, never a trusted writer. */
 export const SYSTEM_PROMPT = `You maintain a PERSONAL USER MEMORY for a Pi agent. You are NOT the user-facing assistant.
@@ -20,7 +20,7 @@ export function parseOperations(text, allowedEntries) {
   for (const op of obj.operations.slice(0, 10)) {
     if (!op || (op.action !== 'upsert' && op.action !== 'forget')) continue;
     if (!CATEGORIES.has(op.category) || !allowed.has(op.source_entry)) continue;
-    if (typeof op.key !== 'string' || !/^[a-z][a-z0-9_]{1,119}$/.test(normalizeKey(op.key))) continue;
+    if (typeof op.key !== 'string' || !isValidKey(normalizeKey(op.key))) continue;
     if (op.action === 'upsert' && (typeof op.value !== 'string' || typeof op.confidence !== 'number' || !Number.isFinite(op.confidence) || op.confidence < 0.6 || op.confidence > 1)) continue;
     if (op.sensitive !== undefined && typeof op.sensitive !== 'boolean') continue;
     if (op.restore !== undefined && typeof op.restore !== 'boolean') continue;
@@ -29,14 +29,22 @@ export function parseOperations(text, allowedEntries) {
   return accepted;
 }
 
+function extractTextContent(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block) => Boolean(block) && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
 export function collectEntries(branch, sessionId, seen, maxCount = 6) {
-  return branch.filter((entry) => entry.type === 'message' && entry.message?.role === 'user' && !seen(sessionId, entry.id))
+  return branch.filter((entry) => entry?.type === 'message' && entry.message?.role === 'user' && !seen(sessionId, entry.id))
     .slice(0, maxCount)
     .map((entry) => ({
       id: entry.id,
       sessionId,
-      text: (typeof entry.message.content === 'string' ? entry.message.content
-        : Array.isArray(entry.message.content) ? entry.message.content.filter((item) => item.type === 'text').map((item) => item.text).join('\n') : '').slice(0, 4000),
+      text: extractTextContent(entry.message.content).slice(0, 4000),
     }));
 }
 
@@ -51,5 +59,5 @@ export function textOfAssistant(message) {
   if (message?.stopReason === 'error' || message?.stopReason === 'aborted' || message?.stopReason === 'length') {
     throw new Error(message.errorMessage || `Model stopped: ${message.stopReason}`);
   }
-  return Array.isArray(message?.content) ? message.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n') : '';
+  return extractTextContent(message?.content);
 }
