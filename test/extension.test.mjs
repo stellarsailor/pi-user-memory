@@ -70,7 +70,7 @@ test('extracts user fact in one session, injects it in a new session, and avoids
   assert.equal(h.calls.length, 1, 'seen entries should not be repeatedly extracted');
   const fresh = harness();
   const event = { messageType: 'user', prompt: 'How should I furnish my new apartment?', systemPromptOptions: { sections: {} } };
-  invoke(fresh, 'before_agent_start', event, fresh.ctx);
+  await invoke(fresh, 'before_agent_start', event, fresh.ctx);
   assert.match(event.systemPromptOptions.sections.pi_user_memory, /light minimalist interiors/);
   await invoke(h, 'session_shutdown');
   await invoke(fresh, 'session_shutdown');
@@ -80,7 +80,7 @@ test('pause/resume and forget work through commands; no raw transcript included 
   const h = harness();
   await command(h, 'pause');
   const event = { messageType: 'user', prompt: 'furniture', systemPromptOptions: {sections:{}}};
-  invoke(h, 'before_agent_start', event, h.ctx);
+  await invoke(h, 'before_agent_start', event, h.ctx);
   assert.equal(event.systemPromptOptions.sections.pi_user_memory, undefined);
   await command(h, 'resume');
   await command(h, 'forget preferences/interior_style');
@@ -326,6 +326,272 @@ test('user-memory search opens editor over 3500 chars with UI, truncates without
     await invoke(withoutUI, 'session_shutdown');
     const cleanup = new MemoryStore(join(dir, 'memory.sqlite'));
     try { cleanup.clear(); } finally { cleanup.close(); }
+  }
+});
+
+test('sources command, includeSourcesInContext fail-closed/opt-in, index command, and zero-vector/secret recall skips', async () => {
+  const configPath = join(dir, 'config.json');
+  const origFetch = globalThis.fetch;
+  const fetchBodies = [];
+  globalThis.fetch = async (_url, req) => {
+    const body = JSON.parse(req.body);
+    fetchBodies.push(body);
+    return {
+      ok: true,
+      json: async () => ({
+        data: body.input.map((_t, index) => ({ index, embedding: [1, 0] })),
+      }),
+    };
+  };
+  try {
+    // Seed one fact directly via store (no vectors yet).
+    const seed = new MemoryStore(join(dir, 'memory.sqlite'));
+    try {
+      seed.apply([{
+        action: 'upsert',
+        category: 'projects',
+        key: 'studio_theme',
+        value: 'Prefers warm natural oak finishes',
+        confidence: 0.95,
+      }], { sessionId: 'sess-src-1', entryId: 'entry-src-1' });
+    } finally { seed.close(); }
+
+    // Embeddings disabled: /user-memory index warns, malformed includeSourcesInContext fails closed.
+    writeFileSync(configPath, JSON.stringify({ includeSourcesInContext: 'true' }));
+    const hDisabled = harness();
+    try {
+      await command(hDisabled, 'index');
+      assert.ok(hDisabled.notifications.some((n) => n.includes('Enable embeddings')));
+
+      await command(hDisabled, 'sources projects/studio_theme');
+      const srcNotice = hDisabled.notifications.find((n) => n.includes('[projects/studio_theme]'));
+      assert.ok(srcNotice);
+      assert.match(srcNotice, /Current source: session="sess-src-1", entry="entry-src-1"/);
+      assert.match(srcNotice, /source pointers, not verified transcript quotations/);
+
+      const evMalformed = { messageType: 'user', prompt: 'woodworking', systemPromptOptions: { sections: {} } };
+      await invoke(hDisabled, 'before_agent_start', evMalformed, hDisabled.ctx);
+      assert.match(evMalformed.systemPromptOptions.sections.pi_user_memory, /warm natural oak/);
+      assert.doesNotMatch(evMalformed.systemPromptOptions.sections.pi_user_memory, /source: session=/);
+    } finally { await invoke(hDisabled, 'session_shutdown'); }
+
+    // Enable embeddings and explicit includeSourcesInContext: true.
+    writeFileSync(configPath, JSON.stringify({
+      includeSourcesInContext: true,
+      embeddings: { enabled: true, baseUrl: 'http://127.0.0.1:11434/v1', model: 'ext-embed' },
+    }));
+    const h = harness();
+    try {
+      // No vectors for ext-embed yet -> skip embedding HTTP call.
+      const evNoVec = { messageType: 'user', prompt: 'woodworking', systemPromptOptions: { sections: {} } };
+      await invoke(h, 'before_agent_start', evNoVec, h.ctx);
+      assert.equal(fetchBodies.length, 0, 'should skip embedding HTTP call when no vectors exist');
+      assert.match(evNoVec.systemPromptOptions.sections.pi_user_memory, /source: session="sess-src-1", entry="entry-src-1"/);
+
+      // Index pending facts via /user-memory index.
+      await command(h, 'index');
+      assert.equal(fetchBodies.length, 1);
+      assert.ok(h.notifications.some((n) => /Indexed \d+ memory vectors/.test(n)));
+
+      // Prompt containing a secret (sk-...) must skip embedding HTTP call.
+      const evSecret = {
+        messageType: 'user',
+        prompt: 'Rotate key sk-proj-1234567890abcdef right now',
+        systemPromptOptions: { sections: {} },
+      };
+      await invoke(h, 'before_agent_start', evSecret, h.ctx);
+      assert.equal(fetchBodies.length, 1, 'should skip embedding HTTP call when prompt contains a secret');
+
+      // Benign prompt with vectors present performs semantic recall.
+      const evClean = { messageType: 'user', prompt: 'interior wood finishes', systemPromptOptions: { sections: {} } };
+      await invoke(h, 'before_agent_start', evClean, h.ctx);
+      assert.equal(fetchBodies.length, 2, 'should query embeddings when vectors exist and prompt is clean');
+    } finally { await invoke(h, 'session_shutdown'); }
+  } finally {
+    globalThis.fetch = origFetch;
+    rmSync(configPath, { force: true });
+  }
+});
+
+test('session_shutdown during in-flight recall and indexing completes cleanly without database-not-open errors', async () => {
+  const configPath = join(dir, 'config.json');
+  const origFetch = globalThis.fetch;
+  try {
+    writeFileSync(configPath, JSON.stringify({
+      embeddings: { enabled: true, baseUrl: 'http://127.0.0.1:11434/v1', model: 'shutdown-embed' },
+    }));
+
+    // Ensure a fact and vector exist for shutdown-embed so recall triggers fetch.
+    const seed = new MemoryStore(join(dir, 'memory.sqlite'));
+    try {
+      seed.apply([{
+        action: 'upsert',
+        category: 'workflows',
+        key: 'shutdown_recall_fact',
+        value: 'Runs tests before committing',
+        confidence: 0.95,
+      }], { sessionId: 'sess-sd-1', entryId: 'entry-sd-1' });
+      const fact = seed.facts().find((f) => f.key === 'shutdown_recall_fact');
+      assert.ok(fact);
+      seed.saveVector(fact.id, fact.value, 'shutdown-embed', [1, 0]);
+    } finally { seed.close(); }
+
+    // 1. Shutdown while before_agent_start semantic recall is in-flight.
+    let resolveRecallFetch;
+    let recallFetchStarted;
+    const recallStartedPromise = new Promise((r) => { recallFetchStarted = r; });
+    globalThis.fetch = async () => {
+      recallFetchStarted();
+      return new Promise((resolve) => {
+        resolveRecallFetch = () => resolve({
+          ok: true,
+          json: async () => ({ data: [{ index: 0, embedding: [1, 0] }] }),
+        });
+      });
+    };
+    const hRecall = harness();
+    const ev = { messageType: 'user', prompt: 'git workflow tips', systemPromptOptions: { sections: {} } };
+    const recallPromise = invoke(hRecall, 'before_agent_start', ev, hRecall.ctx);
+    await recallStartedPromise;
+    await invoke(hRecall, 'session_shutdown');
+    resolveRecallFetch();
+    await recallPromise;
+    assert.equal(ev.systemPromptOptions.sections.pi_user_memory, undefined);
+
+    // 2. Shutdown while /user-memory index is in-flight (and verify concurrent index call skips).
+    const seed2 = new MemoryStore(join(dir, 'memory.sqlite'));
+    try {
+      seed2.apply([{
+        action: 'upsert',
+        category: 'workflows',
+        key: 'shutdown_index_fact',
+        value: 'Uses descriptive commit messages',
+        confidence: 0.95,
+      }], { sessionId: 'sess-sd-2', entryId: 'entry-sd-2' });
+    } finally { seed2.close(); }
+
+    let resolveIndexFetch;
+    let indexFetchStarted;
+    let indexFetchCount = 0;
+    const indexStartedPromise = new Promise((r) => { indexFetchStarted = r; });
+    globalThis.fetch = async (_url, req) => {
+      indexFetchCount++;
+      const body = JSON.parse(req.body);
+      indexFetchStarted();
+      return new Promise((resolve) => {
+        resolveIndexFetch = () => resolve({
+          ok: true,
+          json: async () => ({
+            data: body.input.map((_t, index) => ({ index, embedding: [0, 1] })),
+          }),
+        });
+      });
+    };
+    const hIndex = harness();
+    const indexPromise = command(hIndex, 'index');
+    await indexStartedPromise;
+    await command(hIndex, 'index');
+    assert.equal(indexFetchCount, 1, 'concurrent /user-memory index should not double-index');
+    assert.ok(hIndex.notifications.some((n) => n.includes('already running')));
+    await invoke(hIndex, 'session_shutdown');
+    resolveIndexFetch();
+    await indexPromise;
+
+    // 3. Shutdown while agent_settled indexing is in-flight.
+    let resolveSettledFetch;
+    let settledFetchStarted;
+    const settledStartedPromise = new Promise((r) => { settledFetchStarted = r; });
+    globalThis.fetch = async (_url, req) => {
+      const body = JSON.parse(req.body);
+      settledFetchStarted();
+      return new Promise((resolve) => {
+        resolveSettledFetch = () => resolve({
+          ok: true,
+          json: async () => ({
+            data: body.input.map((_t, index) => ({ index, embedding: [0.5, 0.5] })),
+          }),
+        });
+      });
+    };
+    const hSettled = harness({
+      sessionId: 'sess-sd-3',
+      entryId: 'entry-sd-3',
+      content: 'I prefer concise changelogs.',
+      response: JSON.stringify({
+        operations: [{
+          action: 'upsert',
+          category: 'workflows',
+          key: 'shutdown_settled_fact',
+          value: 'Prefers concise changelogs',
+          confidence: 0.95,
+          importance: 'normal',
+          sensitive: false,
+          source_entry: 'entry-sd-3',
+        }],
+      }),
+    });
+    const settledPromise = invoke(hSettled, 'agent_settled', { aborted: false }, hSettled.ctx);
+    await settledStartedPromise;
+    await invoke(hSettled, 'session_shutdown');
+    resolveSettledFetch();
+    await settledPromise;
+    assert.equal(hSettled.notifications.some((n) => n.includes('database is not open')), false);
+  } finally {
+    globalThis.fetch = origFetch;
+    rmSync(configPath, { force: true });
+  }
+});
+
+test('/user-memory forget confirms with full unbounded match count and forgets rows older than 3,000 facts', async () => {
+  const dbPath = join(dir, 'memory.sqlite');
+  const seed = new MemoryStore(dbPath);
+  let beforeCount;
+  try {
+    const insert = seed.db.prepare(
+      'INSERT INTO facts(id,category,fact_key,value,confidence,updated_at,source_session,source_entry) VALUES(?,?,?,?,?,?,?,?)'
+    );
+    seed.db.exec('BEGIN');
+    for (let i = 0; i < 3040; i++) {
+      const value = ((i >= 0 && i < 20) || (i >= 3020 && i < 3040))
+        ? `extension-unbounded-forget-target ${i}`
+        : `filler fact ${i}`;
+      insert.run(`ext-bulk-${i}`, 'other', `ext_fact_${i}`, value, 0.9, new Date(i).toISOString(), 's', 'e');
+    }
+    seed.db.exec('COMMIT');
+    beforeCount = seed.count();
+    assert.equal(seed.facts().some((f) => f.key === 'ext_fact_0'), false);
+    assert.equal(seed.facts().some((f) => f.key === 'ext_fact_3039'), true);
+  } finally {
+    seed.close();
+  }
+
+  const confirms = [];
+  const h = harness();
+  h.ctx.ui.confirm = async (title, message) => {
+    confirms.push({ title, message });
+    return true;
+  };
+  try {
+    await command(h, 'forget extension-unbounded-forget-target');
+    assert.equal(confirms.length, 1);
+    assert.equal(confirms[0].title, 'Forget memories?');
+    assert.equal(confirms[0].message, 'Delete 40 matching facts?');
+    assert.ok(h.notifications.some((n) => n === '40 fact(s) forgotten. Original Pi transcripts are NOT deleted.'));
+  } finally {
+    await invoke(h, 'session_shutdown');
+  }
+
+  const verify = new MemoryStore(dbPath);
+  try {
+    assert.equal(verify.count(), beforeCount - 40);
+    assert.equal(verify.findMatches('extension-unbounded-forget-target').length, 0);
+    assert.equal(verify.facts(null).some((f) => f.key === 'ext_fact_0'), false);
+    assert.equal(verify.facts(null).some((f) => f.key === 'ext_fact_3039'), false);
+    for (const i of [0, 19, 3020, 3039]) {
+      assert.ok(verify.db.prepare('SELECT 1 FROM tombstones WHERE category=? AND fact_key=?').get('other', `ext_fact_${i}`));
+    }
+  } finally {
+    verify.close();
   }
 });
 
