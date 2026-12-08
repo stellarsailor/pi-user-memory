@@ -48,6 +48,34 @@ test('pause is persisted and export omits source transcript contents',()=>{
  const backup=db.export();assert.equal(backup.facts.length,1);assert.equal(JSON.stringify(backup).includes('raw transcript'),false);db.close();
 });
 
+test('search is Unicode-normalized, literal, bounded and read-only',()=>{
+ const db=setup();
+ try {
+  db.apply([
+   {action:'upsert',category:'preferences',key:'pets',value:'Likes cats 100%',confidence:0.95},
+   {action:'upsert',category:'goals',key:'home',value:'고양이와 살기',confidence:0.95},
+   {action:'upsert',category:'preferences',key:'food',value:'Likes ＣＡＴ-shaped cookies',confidence:0.95},
+  ],src);
+  assert.equal(db.search('  CAT  ').total,2);
+  assert.equal(db.search('preferences/pets').matches[0].key,'pets');
+  assert.equal(db.search('pets').matches[0].key,'pets');
+  assert.equal(db.search('goals').matches[0].key,'home');
+  assert.equal(db.search('고양이').total,1);
+  assert.equal(db.search('%').total,1);
+  assert.equal(db.search('_').total,0);
+  assert.deepEqual(db.search('   '),{matches:[],total:0});
+  const limited=db.search('preferences',1);
+  assert.equal(limited.total,2);
+  assert.equal(limited.matches.length,1);
+  assert.equal(db.search('preferences',0).total,2);
+  assert.equal(db.search('preferences',0).matches.length,0);
+  assert.equal(db.search('preferences',-5).matches.length,0);
+  assert.equal(db.search('preferences',Number.NaN).matches.length,2);
+  assert.equal(db.search('preferences',Number.POSITIVE_INFINITY).matches.length,2);
+  assert.equal(db.count(),3);
+ } finally {db.close();}
+});
+
 test('explicit forget searches beyond 3,000 facts by category/key and atomically forgets bulk matches across the boundary',()=>{
  const db=setup();
  try {

@@ -92,6 +92,7 @@ retains its separate 15-second request timeout. No document/PDF ingest yet.
 /user-memory                    # status
 /user-memory profile            # grouped profile summary
 /user-memory show               # individual saved facts
+/user-memory search cats        # find facts by category, key or value
 /user-memory sources goals/home  # current source and earlier session/entry references
 /user-memory index              # embed up to 24 existing facts
 /user-memory forget cats        # remove matching remembered facts
@@ -101,6 +102,8 @@ retains its separate 15-second request timeout. No document/PDF ingest yet.
 /user-memory export             # owner-readable JSON file in memory directory
 /user-memory clear              # clear facts after confirmation
 ```
+
+Search is read-only and does not call a model, including when memory capture is paused. It uses case-insensitive, Unicode-normalized literal substring matching across saved categories, keys and values. Results are ordered by last update and capped at 120 displayed matches; the total count includes all matches. Short terminal notifications may be truncated.
 
 Users can also naturally say “forget that I like cats” or “I prefer dogs now”: the extractor is instructed to turn explicit forget/correction statements into memory operations. As with all model-based extraction, these are **best-effort**; use `/user-memory show` and `/user-memory forget` when a guaranteed correction is important.
 

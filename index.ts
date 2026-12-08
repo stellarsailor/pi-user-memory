@@ -161,7 +161,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand('user-memory', {
-    description: 'Personal memory: status | profile | show | sources CATEGORY/KEY | index | forget TEXT | export | pause | resume | clear',
+    description: 'Personal memory: status | profile | show | search TEXT | sources CATEGORY/KEY | index | forget TEXT | export | pause | resume | clear',
     handler: async (args, ctx) => {
       if (closed) return;
       activeOps++;
@@ -232,13 +232,27 @@ export default function (pi: ExtensionAPI) {
           if (closed) return;
           store.clear();
           ctx.ui.notify('Saved user memories cleared. Original sessions and exports remain.', 'info');
+        } else if (verb === 'search') {
+          if (!term) { ctx.ui.notify('Usage: /user-memory search <key, category or phrase>', 'warning'); return; }
+          const { matches, total } = store.search(term);
+          if (!total) { ctx.ui.notify('No matching saved memories.', 'info'); return; }
+          const heading = matches.length < total
+            ? `User memory search: ${total} match(es); showing ${matches.length}`
+            : `User memory search: ${total} match(es)`;
+          const content = describeFacts(matches);
+          if (ctx.hasUI && content.length > 3500) {
+            await ctx.ui.editor(heading + ' (read-only preview)', content);
+          } else {
+            const preview = content.slice(0, 3500);
+            ctx.ui.notify(heading + '\n' + preview + (preview.length < content.length ? '\n[Output truncated]' : ''), 'info');
+          }
         } else if (verb === 'export') {
           mkdirSync(HOME, { recursive: true, mode: 0o700 });
           const target = join(HOME, `user-memory-export-${Date.now()}.json`);
           writeFileSync(target, JSON.stringify(store.export(), null, 2), { mode: 0o600, flag: 'wx' });
           ctx.ui.notify(`Memory exported: ${target}`, 'info');
         } else {
-          ctx.ui.notify('Usage: /user-memory [status|profile|show|sources CATEGORY/KEY|index|forget TEXT|export|pause|resume|clear]', 'info');
+          ctx.ui.notify('Usage: /user-memory [status|profile|show|search TEXT|sources CATEGORY/KEY|index|forget TEXT|export|pause|resume|clear]', 'info');
         }
       } finally {
         activeOps--;
