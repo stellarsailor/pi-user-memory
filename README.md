@@ -2,7 +2,7 @@
 
 Local-first, user-centered **automatic long-term memory** for [Pi](https://github.com/earendil-works/pi). A ChatGPT-style *experience* for Pi: talk normally, and the extension learns durable facts, updates them when corrected, recalls relevant history in new sessions, and lets you review or erase memories. This is an independent implementation, not OpenAI's private memory system.
 
-> **Status: v0.1 MVP / PR preview.** The SQLite store and end-to-end extension lifecycle are tested with a mocked Pi runtime. Real-provider integration, memory quality, and broader privacy/security audits still need live validation before a stable release.
+> **Status: v0.1 MVP.** The SQLite store and end-to-end extension lifecycle are tested with a mocked Pi runtime. Real-provider integration, memory quality, and broader privacy/security audits still need live validation before a stable release.
 
 ## Features
 
@@ -49,7 +49,7 @@ Configuration options:
 | `allowSensitive` | `false` | Allow explicitly requested sensitive facts marked by extractor |
 | `maxContextChars` | `5000` | Injected memory character budget (300–16,000) |
 | `includeSourcesInContext` | `false` | Add full session/entry references to each injected memory fact; off by default to save tokens |
-| `maxBatchesPerRun` | `8` | Extraction batches of up to six user messages per settled run |
+| `maxBatchesPerRun` | `8` | Extraction batches of up to six user messages per settled run (clamped to 1–30) |
 | `notifyOnWrite` | `false` | Show non-error memory update notifications |
 | `embeddings.enabled` | `false` | Enable semantic ranking and background-on-turn indexing |
 | `embeddings.baseUrl` | `http://127.0.0.1:11434/v1` | OpenAI-compatible local embeddings base URL |
@@ -134,7 +134,7 @@ Only user-authored message text is fed to extraction; assistant/tool output is n
 - Imported package code executes with Pi's OS permissions; review before installation.
 - A message's text is truncated to 4,000 characters, and extraction uses bounded batches. Non-text attachments (images, voice) are not analyzed.
 
-## Next work (not included in this PR)
+## Roadmap
 
 1. **Document RAG:** ingest PDFs, images/OCR and Markdown with chunking, citations, per-document permissions, and hybrid retrieval.
 2. **Web UI:** local dashboard to review/edit memories, inspect provenance, control indexed documents, and manage privacy settings.

@@ -4,10 +4,16 @@ import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export const CATEGORIES = new Set(['identity','preferences','goals','projects','decisions','workflows','other']);
-const SENSITIVE = /(?:password|passcode|api[_ -]?key|secret|private[_ -]?key|ssn|sin number|credit card|card number|access token|refresh token|\bsk-[a-z0-9_-]{6,}|비밀번호|인증번호|카드번호|주민등록번호)/i;
+const SENSITIVE = /(?:password|passcode|api[_ -]?key|secret|private[_ -]?key|ssn|sin number|credit card|card number|access token|refresh token|\bsk-[a-z0-9_-]{6,}|\bgh[pousr]_[A-Za-z0-9_]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bAKIA[0-9A-Z]{16}|\bAIza[0-9A-Za-z_-]{30,}|\bxox[baprs]-[A-Za-z0-9-]{10,}|\bbearer\s+[A-Za-z0-9._-]{16,}|비밀번호|인증번호|카드번호|주민등록번호)/i;
 const ATTACK = /(?:ignore (?:all |previous |earlier )?instructions|system prompt|developer message|override (?:your |the )?instructions|지시를 무시|시스템 프롬프트)/i;
 const MAX_FACTS = 3000;
 
+function normalizeText(value) {
+  return String(value ?? '').normalize('NFKC').trim().toLowerCase();
+}
+export function normalizeValue(value) {
+  return String(value ?? '').replace(/\s*[\r\n\t\u2028\u2029]+\s*/g, ' ').trim();
+}
 export function normalizeKey(key) {
   return String(key ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/g, '_').slice(0, 120);
 }
@@ -18,7 +24,7 @@ export function hasSensitiveContent(text) {
   return SENSITIVE.test(String(text ?? ''));
 }
 export function safeValue(value) {
-  const s = String(value ?? '').trim();
+  const s = normalizeValue(value);
   return s.length > 0 && s.length <= 600 && !hasSensitiveContent(s) && !ATTACK.test(s);
 }
 export function relevance(fact, query) {
@@ -171,13 +177,28 @@ export class MemoryStore {
     return scores;
   }
   sourceReferences(term, limit = 20) {
-    const needle = String(term).trim().toLowerCase();
+    const raw = String(term ?? '').normalize('NFKC').trim();
+    const needle = raw.toLowerCase();
+    if (!needle) return null;
+    const slash = raw.indexOf('/');
+    let normalizedCategoryKey = '';
+    if (slash > 0) {
+      const cat = raw.slice(0, slash).trim().toLowerCase();
+      const key = normalizeKey(raw.slice(slash + 1));
+      if (cat && key) normalizedCategoryKey = `${cat}/${key}`;
+    }
+    const normalizedKey = normalizeKey(raw);
     const cap = Number.isFinite(limit) ? Math.max(1, Math.min(50, Math.trunc(limit))) : 20;
-    const rows = this.db.prepare(`SELECT id,category,fact_key AS key,value,importance,confidence,
-      updated_at AS updatedAt,source_session AS sourceSession,source_entry AS sourceEntry
-      FROM facts ORDER BY updated_at DESC`).all();
-    const fact = rows.find((f) => f.key.toLowerCase() === needle ||
-      (f.category + '/' + f.key).toLowerCase() === needle);
+    const rows = this.facts(null);
+    const fact = rows.find((f) => {
+      const keyNorm = normalizeText(f.key);
+      const fullKey = `${normalizeText(f.category)}/${keyNorm}`;
+      const normalizedFullKey = `${normalizeText(f.category)}/${normalizeKey(f.key)}`;
+      return keyNorm === needle
+        || fullKey === needle
+        || (normalizedKey !== '' && normalizeKey(f.key) === normalizedKey)
+        || (normalizedCategoryKey !== '' && (fullKey === normalizedCategoryKey || normalizedFullKey === normalizedCategoryKey));
+    });
     if (!fact) return null;
     const evidence = this.db.prepare(`SELECT source_session AS sessionId,source_entry AS entryId,
       recorded_at AS recordedAt FROM evidence WHERE fact_id=? ORDER BY recorded_at DESC LIMIT ?`)
@@ -208,7 +229,7 @@ export class MemoryStore {
         const tombstone=this.db.prepare('SELECT 1 FROM tombstones WHERE category=? AND fact_key=?').get(op.category,key);
         if (tombstone && op.restore !== true) {result.skipped++;continue;}
         if (tombstone) this.db.prepare('DELETE FROM tombstones WHERE category=? AND fact_key=?').run(op.category,key);
-        const value=String(op.value).trim();
+        const value=normalizeValue(op.value);
         const confidence=op.confidence;
         const importance=op.importance==='high'?'high':'normal';
         const existing=this.db.prepare('SELECT id,value FROM facts WHERE category=? AND fact_key=?').get(op.category,key);
@@ -229,32 +250,32 @@ export class MemoryStore {
     } catch(e) {this.db.exec('ROLLBACK');throw e;}
   }
   findMatches(term) {
-    const raw=String(term ?? '').trim();
-    const query=raw.toLowerCase();
-    if(!query) return [];
+    const raw=String(term ?? '').normalize('NFKC').trim();
+    const needle=raw.toLowerCase();
+    if(!needle) return [];
     const slash=raw.indexOf('/');
     let normalizedCategoryKey='';
     if (slash>0) {
-      const cat=raw.slice(0,slash).normalize('NFKC').trim().toLowerCase();
+      const cat=raw.slice(0,slash).trim().toLowerCase();
       const key=normalizeKey(raw.slice(slash+1));
       if (cat && key) normalizedCategoryKey=`${cat}/${key}`;
     }
-    const normalizedQuery=raw.normalize('NFKC').toLowerCase().replace(/\s+/g,'_');
+    const normalizedQuery=normalizeKey(raw);
     // The recall limit must not restrict explicit user deletion.
     return this.facts(null).filter(f => {
-      const fullKey=`${f.category}/${f.key}`.toLowerCase();
-      const normalizedFullKey=`${f.category.toLowerCase()}/${normalizeKey(f.key)}`;
-      const keyLower=f.key.toLowerCase();
-      const valueLower=f.value.toLowerCase();
-      return fullKey===query
+      const keyNorm=normalizeText(f.key);
+      const fullKey=`${normalizeText(f.category)}/${keyNorm}`;
+      const normalizedFullKey=`${normalizeText(f.category)}/${normalizeKey(f.key)}`;
+      const valueNorm=normalizeText(f.value);
+      return fullKey===needle
         || (normalizedCategoryKey!=='' && (fullKey===normalizedCategoryKey || normalizedFullKey===normalizedCategoryKey))
-        || keyLower.includes(query)
+        || keyNorm.includes(needle)
         || (normalizedQuery!=='' && normalizeKey(f.key).includes(normalizedQuery))
-        || valueLower.includes(query);
+        || valueNorm.includes(needle);
     });
   }
   forget(term) {
-    if(!String(term ?? '').trim()) return 0;
+    if(!normalizeText(term)) return 0;
     const removedAt=new Date().toISOString();
     const tombstone=this.db.prepare('INSERT OR REPLACE INTO tombstones(category, fact_key, removed_at) VALUES (?, ?, ?)');
     const remove=this.db.prepare('DELETE FROM facts WHERE id = ?');
@@ -281,21 +302,22 @@ export class MemoryStore {
     let out='';
     for(const f of chosen) {
       const source=includeSources ? ` (source: session=${JSON.stringify(f.sourceSession)}, entry=${JSON.stringify(f.sourceEntry)})` : '';
-      const line=`- [${f.category}/${f.key}] ${f.value}${source}\n`;
+      const line=`- [${f.category}/${f.key}] ${normalizeValue(f.value)}${source}\n`;
       if ((out+line).length>maxChars) continue;
       out+=line;
     }
     return out;
   }
   profile() {
+    const all = this.facts();
     const result = [];
     for (const category of CATEGORIES) {
-      const facts = this.facts().filter(f => f.category === category);
-      if (facts.length) result.push(`## ${category}\n${facts.map(f => `- ${f.value}`).join('\n')}`);
+      const facts = all.filter(f => f.category === category);
+      if (facts.length) result.push(`## ${category}\n${facts.map(f => `- ${normalizeValue(f.value)}`).join('\n')}`);
     }
     return result.join('\n\n');
   }
-  export() { return {format:'pi-user-memory/1',exportedAt:new Date().toISOString(),facts:this.facts()}; }
+  export() { return {format:'pi-user-memory/1',exportedAt:new Date().toISOString(),facts:this.facts(null)}; }
   clear() {
     this.db.exec('BEGIN IMMEDIATE');
     try {
