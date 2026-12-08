@@ -1,4 +1,4 @@
-import { CATEGORIES, normalizeKey } from './store.mjs';
+import { CATEGORIES, isValidKey, normalizeKey } from './store.mjs';
 
 /** Extract only durable, user-authored claims. The model is a fallible classifier, never a trusted writer. */
 export const SYSTEM_PROMPT = `You maintain a PERSONAL USER MEMORY for a Pi agent. You are NOT the user-facing assistant.
@@ -20,7 +20,7 @@ export function parseOperations(text, allowedEntries) {
   for (const op of obj.operations.slice(0, 10)) {
     if (!op || (op.action !== 'upsert' && op.action !== 'forget')) continue;
     if (!CATEGORIES.has(op.category) || !allowed.has(op.source_entry)) continue;
-    if (typeof op.key !== 'string' || !/^[a-z][a-z0-9_]{1,119}$/.test(normalizeKey(op.key))) continue;
+    if (typeof op.key !== 'string' || !isValidKey(normalizeKey(op.key))) continue;
     if (op.action === 'upsert' && (typeof op.value !== 'string' || typeof op.confidence !== 'number' || !Number.isFinite(op.confidence) || op.confidence < 0.6 || op.confidence > 1)) continue;
     if (op.sensitive !== undefined && typeof op.sensitive !== 'boolean') continue;
     if (op.restore !== undefined && typeof op.restore !== 'boolean') continue;
