@@ -29,6 +29,15 @@ function isLocalModel(model: { baseUrl?: string } | null | undefined) {
     return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname);
   } catch { return false; }
 }
+function validMemoryModel(value: unknown): { provider: string; id: string } | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as { provider?: unknown; id?: unknown };
+  if (typeof candidate.provider !== 'string' || typeof candidate.id !== 'string') return null;
+  const provider = candidate.provider.trim();
+  const id = candidate.id.trim();
+  if (!provider || !id) return null;
+  return { provider, id };
+}
 function describeFacts(rows: ReturnType<MemoryStore['facts']>) {
   return rows.map((f) => `[${f.category}/${f.key}] ${f.value}`).join('\n');
 }
@@ -51,7 +60,12 @@ export default function (pi: ExtensionAPI) {
   pi.on('agent_settled', async (event, ctx) => {
     const cfg = getConfig();
     if (closed || working || event.aborted || !cfg.enabled || !store.getSetting('enabled', true)) return;
-    const model = cfg.memoryModel ? ctx.modelRegistry.find(cfg.memoryModel.provider, cfg.memoryModel.id) : ctx.model;
+    const configured = cfg.memoryModel == null ? null : validMemoryModel(cfg.memoryModel);
+    const model = cfg.memoryModel == null
+      ? ctx.model
+      : configured
+        ? ctx.modelRegistry.find(configured.provider, configured.id)
+        : undefined;
     if (!model) { ctx.ui.notify('User memory: model unavailable; nothing was saved', 'warning'); return; }
     if (cfg.localOnly && !isLocalModel(model)) {
       if (cfg.notifyOnWrite) ctx.ui.notify('User memory: localOnly blocked this nonlocal model', 'warning');
@@ -96,7 +110,13 @@ export default function (pi: ExtensionAPI) {
       if (verb === 'status') {
         const cfg = getConfig();
         const enabled = cfg.enabled && store.getSetting('enabled', true);
-        ctx.ui.notify(`User memory: ${enabled ? 'ON' : 'OFF'} | ${store.count()} facts | model: ${cfg.memoryModel ? `${cfg.memoryModel.provider}/${cfg.memoryModel.id}` : 'current Pi model'} | localOnly: ${cfg.localOnly} | db: ${DB}`, 'info');
+        const configured = cfg.memoryModel == null ? null : validMemoryModel(cfg.memoryModel);
+        const modelLabel = cfg.memoryModel == null
+          ? (ctx.model?.provider && ctx.model?.id ? `current Pi model (${ctx.model.provider}/${ctx.model.id})` : 'current Pi model (none)')
+          : configured
+            ? `${configured.provider}/${configured.id}`
+            : 'invalid memoryModel config';
+        ctx.ui.notify(`User memory: ${enabled ? 'ON' : 'OFF'} | ${store.count()} facts | model: ${modelLabel} | localOnly: ${cfg.localOnly} | db: ${DB}`, 'info');
       } else if (verb === 'show' || verb === 'profile') {
         const content = verb === 'profile' ? store.profile() : describeFacts(store.facts(120));
         if (ctx.hasUI && content.length > 4000) {
